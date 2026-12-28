@@ -1,0 +1,1019 @@
+namespace blood_cluster
+
+/// Error raised while encoding or decoding Effect SchemaBinary frames.
+@derive(Eq, Show)
+pub enum BinaryError {
+    Truncated,
+    InvalidEnvelope { got: u8 },
+    FingerprintMismatch,
+    InvalidVarint,
+    FrameTooLarge { len: u64, max: u64 },
+    InvalidTag { tag: u64 },
+    InvalidUtf8,
+    LeftoverBytes { remaining: u64 },
+    MissingField { name: str },
+    InvalidValue { expected: str },
+}
+
+pub const ENVELOPE_DEFAULT: u8 = 0x20u8
+pub const ENVELOPE_FINGERPRINT: u8 = 0x21u8
+pub const DEFAULT_MAX_FRAME_SIZE: u64 = 16u64 * 1024u64 * 1024u64
+
+// SchemaBinary default-mode struct field wire kinds (field_tag = field_id * 8 + kind).
+pub const FIELD_WIRE_SIZED: u64 = 0u64
+pub const FIELD_WIRE_VARINT: u64 = 1u64
+pub const FIELD_WIRE_FIXED64: u64 = 2u64
+pub const FIELD_WIRE_FALSE: u64 = 3u64
+pub const FIELD_WIRE_TRUE: u64 = 4u64
+pub const FIELD_WIRE_DECIMAL: u64 = 5u64
+pub const FIELD_WIRE_FIXED32: u64 = 6u64
+pub const FIELD_WIRE_EMPTY: u64 = 7u64
+pub const FIELD_WIRE_FACTOR: u64 = 8u64
+
+// SchemaBinary union member kind tags (`K` in Effect SchemaBinary.ts).
+pub const K_BOOL: u8 = 1u8
+pub const K_NULL: u8 = 2u8
+pub const K_UNDEFINED: u8 = 3u8
+pub const K_NUMBER: u8 = 4u8
+pub const K_STRING: u8 = 5u8
+pub const K_BYTES: u8 = 6u8
+pub const K_BIGINT: u8 = 7u8
+pub const K_INT64: u8 = 8u8
+pub const K_STRUCT: u8 = 9u8
+pub const K_VARIANT: u8 = 10u8
+pub const K_ARRAY: u8 = 11u8
+pub const K_OPTION: u8 = 12u8
+pub const K_RESULT: u8 = 13u8
+pub const K_DURATION: u8 = 14u8
+pub const K_BIG_DECIMAL: u8 = 15u8
+pub const K_DATE_TIME_ZONED: u8 = 16u8
+pub const K_JSON: u8 = 17u8
+pub const K_EXIT: u8 = 18u8
+pub const K_CAUSE: u8 = 19u8
+pub const K_CAUSE_REASON: u8 = 20u8
+
+// Exact 8-byte layout fingerprint of Effect 4.1.2 / 4.2.1 `RpcMessage.EncodedSchema`.
+pub const RPC_MESSAGE_FINGERPRINT: [u8; 8] = [
+    0xa7u8, 0x1fu8, 0xbfu8, 0x48u8, 0x86u8, 0x12u8, 0xffu8, 0x6bu8,
+]
+
+// Positional union tags for `RpcMessage.EncodedSchema` (sorted by sentinel hash).
+pub const RPC_POS_ACK: u64 = 0u64
+pub const RPC_POS_EXIT: u64 = 1u64
+pub const RPC_POS_DEFECT: u64 = 2u64
+pub const RPC_POS_PING: u64 = 3u64
+pub const RPC_POS_EOF: u64 = 4u64
+pub const RPC_POS_CHUNK: u64 = 5u64
+pub const RPC_POS_PONG: u64 = 6u64
+pub const RPC_POS_REQUEST: u64 = 7u64
+pub const RPC_POS_INTERRUPT: u64 = 8u64
+
+/// 32-bit FNV-1a hash used by Effect `SchemaBinary` for field IDs and sentinel tags.
+@overflow(wrap)
+pub fn fnv32(data: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5u32
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u32()) * 0x0100_0193u32
+    }
+    h
+}
+
+/// Computes the FNV-1a field ID for a struct property name.
+pub fn field_id(name: str) -> u32 {
+    fnv32(name)
+}
+
+/// Computes the sentinel hash tag for a single string sentinel (e.g. `_tag: "Request"`).
+pub fn sentinel_tag(key: str, val: str) -> u32 {
+    let b = std.bytes.Bytes.with_capacity(10u64 + key.len() + val.len())
+    b.push_byte(1u8)
+    b.push_u32_le(key.len().to_u32())
+    b.push_str(key)
+    b.push_byte(1u8)
+    b.push_u32_le(val.len().to_u32())
+    b.push_str(val)
+    fnv32(b.view_of())
+}
+
+pub fn uvarint_len(n: u64) -> u64 {
+    let v = n
+    let size: u64 = 1u64
+    while v > 0x7fu64 {
+        v = v >> 7u64
+        size = size + 1u64
+    }
+    size
+}
+
+/// Growable binary writer matching Effect `SchemaBinary.Writer`.
+pub struct BinaryWriter {
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn BinaryWriter.new() -> BinaryWriter {
+    BinaryWriter { buf: std.bytes.Bytes.with_capacity(256u64) }
+}
+
+pub fn BinaryWriter.with_capacity(cap: u64) -> BinaryWriter {
+    BinaryWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn BinaryWriter.len(w: BinaryWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn BinaryWriter.byte(mut w: BinaryWriter, b: u8) {
+    w.buf.push_byte(b)
+}
+
+pub fn BinaryWriter.bytes(mut w: BinaryWriter, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn BinaryWriter.utf8(mut w: BinaryWriter, s: str) {
+    w.buf.push_str(s)
+}
+
+pub fn BinaryWriter.u32_le(mut w: BinaryWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+@overflow(wrap)
+pub fn BinaryWriter.i32_le(mut w: BinaryWriter, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+pub fn BinaryWriter.u64_le(mut w: BinaryWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+@overflow(wrap)
+pub fn BinaryWriter.i64_le(mut w: BinaryWriter, v: i64) {
+    w.buf.push_u64_le(v.to_u64())
+}
+
+pub fn BinaryWriter.f64_le(mut w: BinaryWriter, v: f64) {
+    w.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn BinaryWriter.uvarint(mut w: BinaryWriter, n: u64) {
+    let v = n
+    while v > 0x7fu64 {
+        w.buf.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    w.buf.push_byte(v.to_u8())
+}
+
+/// ZigZag-encoded signed 64-bit integer (used by Effect `Schema.BigInt` / `Snowflake`).
+@overflow(wrap)
+pub fn BinaryWriter.zigzag_i64(mut w: BinaryWriter, n: i64) {
+    let u = ((n << 1i64) ^ (n >> 63i64)).to_u64()
+    w.uvarint(u)
+}
+
+/// Sign-magnitude varint (used by Effect `Schema.Int` / integer `Schema.Number`).
+pub fn BinaryWriter.sign_magnitude_i64(mut w: BinaryWriter, n: i64) {
+    let code: u64 = if n < 0i64 {
+        ((-n).to_u64() * 2u64) + 1u64
+    } else {
+        n.to_u64() * 2u64
+    }
+    w.uvarint(code)
+}
+
+/// Reserves a 1-byte length prefix; call `end_sized(mark)` after writing the body.
+pub fn BinaryWriter.begin_sized(mut w: BinaryWriter) -> u64 {
+    let mark = w.buf.len()
+    w.buf.push_byte(0u8)
+    mark
+}
+
+/// Backfills the uvarint length prefix reserved at `mark`, shifting in place if >= 128 bytes.
+pub fn BinaryWriter.end_sized(mut w: BinaryWriter, mark: u64) {
+    let size = w.buf.len() - mark - 1u64
+    if size < 0x80u64 {
+        w.buf.set(mark, size.to_u8())
+        return
+    }
+    let vlen = uvarint_len(size)
+    let extra = vlen - 1u64
+    let old_len = w.buf.len()
+    w.buf.resize(old_len + extra, 0u8)
+    w.buf.copy_within(mark + vlen, mark + 1u64, size)
+    let v = size
+    let p = mark
+    while v > 0x7fu64 {
+        w.buf.set(p, ((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+        p = p + 1u64
+    }
+    w.buf.set(p, v.to_u8())
+}
+
+/// Writes a length-prefixed UTF-8 string.
+pub fn BinaryWriter.sized_str(mut w: BinaryWriter, s: str) {
+    w.uvarint(s.len())
+    w.utf8(s)
+}
+
+/// Writes a length-prefixed raw byte slice.
+pub fn BinaryWriter.sized_bytes(mut w: BinaryWriter, data: [u8]) {
+    w.uvarint(data.len())
+    w.bytes(data)
+}
+
+/// Writes a default-mode struct field header for a sized value and returns the size mark.
+pub fn BinaryWriter.begin_field_sized(mut w: BinaryWriter, fid: u32) -> u64 {
+    w.uvarint(fid.to_u64() * FIELD_WIRE_FACTOR + FIELD_WIRE_SIZED)
+    w.begin_sized()
+}
+
+/// Writes a default-mode struct boolean field (no payload bytes; value rides in wire kind).
+pub fn BinaryWriter.field_bool(mut w: BinaryWriter, fid: u32, v: bool) {
+    let kind = if v { FIELD_WIRE_TRUE } else { FIELD_WIRE_FALSE }
+    w.uvarint(fid.to_u64() * FIELD_WIRE_FACTOR + kind)
+}
+
+/// Writes a default-mode struct sign-magnitude integer field.
+pub fn BinaryWriter.field_int(mut w: BinaryWriter, fid: u32, v: i64) {
+    w.uvarint(fid.to_u64() * FIELD_WIRE_FACTOR + FIELD_WIRE_VARINT)
+    w.sign_magnitude_i64(v)
+}
+
+/// Writes a default-mode struct f64 field.
+pub fn BinaryWriter.field_f64(mut w: BinaryWriter, fid: u32, v: f64) {
+    w.uvarint(fid.to_u64() * FIELD_WIRE_FACTOR + FIELD_WIRE_FIXED64)
+    w.f64_le(v)
+}
+
+/// Writes a default-mode struct string field.
+pub fn BinaryWriter.field_str(mut w: BinaryWriter, fid: u32, s: str) {
+    w.uvarint(fid.to_u64() * FIELD_WIRE_FACTOR + FIELD_WIRE_SIZED)
+    w.sized_str(s)
+}
+
+/// Writes a default-mode struct raw bytes field.
+pub fn BinaryWriter.field_bytes(mut w: BinaryWriter, fid: u32, data: [u8]) {
+    w.uvarint(fid.to_u64() * FIELD_WIRE_FACTOR + FIELD_WIRE_SIZED)
+    w.sized_bytes(data)
+}
+
+/// Writes a default-mode struct zigzag bigint field (e.g. Snowflake).
+pub fn BinaryWriter.field_bigint(mut w: BinaryWriter, fid: u32, v: i64) {
+    let mark = w.begin_field_sized(fid)
+    w.zigzag_i64(v)
+    w.end_sized(mark)
+}
+
+/// Writes a default-mode union variant prefix (`K_VARIANT` + `u32le(tag)`).
+pub fn BinaryWriter.variant_prefix(mut w: BinaryWriter, tag: u32) {
+    w.byte(K_VARIANT)
+    w.u32_le(tag)
+}
+
+/// Starts a default-mode (`0x20`) frame and returns the frame mark.
+pub fn BinaryWriter.begin_default_frame(mut w: BinaryWriter) -> u64 {
+    let mark = w.begin_sized()
+    w.byte(ENVELOPE_DEFAULT)
+    mark
+}
+
+/// Consumes the writer and returns the owned byte buffer.
+pub fn BinaryWriter.into_vec(move w: BinaryWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Zero-allocation slice cursor matching Effect `SchemaBinary.Reader`.
+@derive(Copy)
+pub struct BinaryReader {
+    pub pos: u64,
+    pub end: u64,
+}
+
+pub fn BinaryReader.new(src: [u8]) -> BinaryReader {
+    BinaryReader { pos: 0u64, end: src.len() }
+}
+
+pub fn BinaryReader.remaining(r: BinaryReader) -> u64 {
+    r.end - r.pos
+}
+
+pub fn BinaryReader.byte(mut r: BinaryReader, src: [u8]) -> u8 fails { BinaryError } {
+    if r.pos >= r.end {
+        fail .Truncated
+    }
+    let b = src[r.pos]
+    r.pos = r.pos + 1u64
+    b
+}
+
+pub fn BinaryReader.enter(mut r: BinaryReader, len: u64) -> u64 fails { BinaryError } {
+    if len > r.end - r.pos {
+        fail .Truncated
+    }
+    let saved = r.end
+    r.end = r.pos + len
+    saved
+}
+
+pub fn BinaryReader.exit(mut r: BinaryReader, saved: u64) {
+    r.pos = r.end
+    r.end = saved
+}
+
+pub fn BinaryReader.ensure_done(r: BinaryReader) fails { BinaryError } {
+    if r.pos != r.end {
+        fail .LeftoverBytes { remaining: r.end - r.pos }
+    }
+}
+
+pub fn BinaryReader.uvarint(mut r: BinaryReader, src: [u8]) -> u64 fails { BinaryError } {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    for i in 0u64..10u64 {
+        let b = r.byte(src)?
+        if i == 9u64 && b > 1u8 {
+            fail .InvalidVarint
+        }
+        val = val | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return val
+        }
+        shift = shift + 7u64
+    }
+    fail .InvalidVarint
+}
+
+@overflow(wrap)
+pub fn BinaryReader.zigzag_i64(mut r: BinaryReader, src: [u8]) -> i64 fails { BinaryError } {
+    let u = r.uvarint(src)?
+    let shifted = (u >> 1u64).to_i64()
+    let sign = -((u & 1u64).to_i64())
+    shifted ^ sign
+}
+
+pub fn BinaryReader.sign_magnitude_i64(mut r: BinaryReader, src: [u8]) -> i64 fails { BinaryError } {
+    let code = r.uvarint(src)?
+    let mag = (code >> 1u64).to_i64()
+    if (code & 1u64) == 1u64 { -mag } else { mag }
+}
+
+pub fn BinaryReader.u32_le(mut r: BinaryReader, src: [u8]) -> u32 fails { BinaryError } {
+    if r.end - r.pos < 4u64 {
+        fail .Truncated
+    }
+    let p = r.pos
+    let v = src[p].to_u32()
+        | (src[p + 1u64].to_u32() << 8u32)
+        | (src[p + 2u64].to_u32() << 16u32)
+        | (src[p + 3u64].to_u32() << 24u32)
+    r.pos = p + 4u64
+    v
+}
+
+@overflow(wrap)
+pub fn BinaryReader.i32_le(mut r: BinaryReader, src: [u8]) -> i32 fails { BinaryError } {
+    r.u32_le(src)?.to_i32()
+}
+
+pub fn BinaryReader.u64_le(mut r: BinaryReader, src: [u8]) -> u64 fails { BinaryError } {
+    if r.end - r.pos < 8u64 {
+        fail .Truncated
+    }
+    let p = r.pos
+    let v = src[p].to_u64()
+        | (src[p + 1u64].to_u64() << 8u64)
+        | (src[p + 2u64].to_u64() << 16u64)
+        | (src[p + 3u64].to_u64() << 24u64)
+        | (src[p + 4u64].to_u64() << 32u64)
+        | (src[p + 5u64].to_u64() << 40u64)
+        | (src[p + 6u64].to_u64() << 48u64)
+        | (src[p + 7u64].to_u64() << 56u64)
+    r.pos = p + 8u64
+    v
+}
+
+@overflow(wrap)
+pub fn BinaryReader.i64_le(mut r: BinaryReader, src: [u8]) -> i64 fails { BinaryError } {
+    r.u64_le(src)?.to_i64()
+}
+
+pub fn BinaryReader.f64_le(mut r: BinaryReader, src: [u8]) -> f64 fails { BinaryError } {
+    std.f64.from_bits(r.u64_le(src)?)
+}
+
+pub fn BinaryReader.take_vec(mut r: BinaryReader, src: [u8], n: u64) -> Vec<u8> fails { BinaryError } {
+    if n > r.end - r.pos {
+        fail .Truncated
+    }
+    let out = Vec.with_capacity<u8>(n)
+    let end = r.pos + n
+    for i in r.pos..end {
+        out.push(src[i])
+    }
+    r.pos = end
+    out
+}
+
+pub fn BinaryReader.read_utf8(mut r: BinaryReader, src: [u8], n: u64) -> str fails { BinaryError } {
+    if n > r.end - r.pos {
+        fail .Truncated
+    }
+    let slice = src[r.pos..(r.pos + n)]
+    r.pos = r.pos + n
+    try { std.bytes.to_str(slice)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+pub fn BinaryReader.read_sized_str(mut r: BinaryReader, src: [u8]) -> str fails { BinaryError } {
+    let n = r.uvarint(src)?
+    r.read_utf8(src, n)?
+}
+
+pub fn BinaryReader.read_sized_bytes(mut r: BinaryReader, src: [u8]) -> Vec<u8> fails { BinaryError } {
+    let n = r.uvarint(src)?
+    r.take_vec(src, n)?
+}
+
+pub fn BinaryReader.skip(mut r: BinaryReader, n: u64) fails { BinaryError } {
+    if n > r.end - r.pos {
+        fail .Truncated
+    }
+    r.pos = r.pos + n
+}
+
+priv fn skip_varint(mut r: BinaryReader, src: [u8]) fails { BinaryError } {
+    loop () {
+        let b = r.byte(src)?
+        if (b & 0x80u8) == 0u8 {
+            return
+        }
+        continue()
+    }
+}
+
+/// Skips an unknown struct field payload in default-mode forward-compatible decoding.
+pub fn BinaryReader.skip_field_payload(mut r: BinaryReader, src: [u8], kind: u64) fails { BinaryError } {
+    if kind == FIELD_WIRE_SIZED {
+        let n = r.uvarint(src)?
+        r.skip(n)?
+    } else if kind == FIELD_WIRE_VARINT {
+        skip_varint(mut r, src)?
+    } else if kind == FIELD_WIRE_FIXED64 {
+        r.skip(8u64)?
+    } else if kind == FIELD_WIRE_FALSE || kind == FIELD_WIRE_TRUE || kind == FIELD_WIRE_EMPTY {
+        ()
+    } else if kind == FIELD_WIRE_DECIMAL {
+        skip_varint(mut r, src)?
+        skip_varint(mut r, src)?
+    } else if kind == FIELD_WIRE_FIXED32 {
+        r.skip(4u64)?
+    } else {
+        fail .InvalidTag { tag: kind }
+    }
+}
+
+/// Opens a default-mode (`0x20`) length-prefixed frame and returns its saved outer end.
+pub fn BinaryReader.enter_default_frame(mut r: BinaryReader, src: [u8]) -> u64 fails { BinaryError } {
+    let flen = r.uvarint(src)?
+    if flen == 0u64 {
+        fail .InvalidValue { expected: "nonzero frame length" }
+    }
+    let saved = r.enter(flen)?
+    let env = r.byte(src)?
+    if env != ENVELOPE_DEFAULT {
+        fail .InvalidEnvelope { got: env }
+    }
+    saved
+}
+
+/// Reads a `Schema.Number` value from the current bounded window (`r.remaining()`).
+pub fn BinaryReader.read_number_value(mut r: BinaryReader, src: [u8]) -> f64 fails { BinaryError } {
+    let rem = r.remaining()
+    if rem == 8u64 {
+        return r.f64_le(src)?
+    }
+    if rem == 0u64 || rem > 7u64 {
+        fail .InvalidValue { expected: "number" }
+    }
+    let val = r.sign_magnitude_i64(src)?
+    if r.remaining() == 0u64 {
+        return val.to_f64()
+    }
+    let scale = r.byte(src)?
+    if r.remaining() != 0u64 || scale == 0u8 || scale > 8u8 {
+        fail .InvalidValue { expected: "decimal" }
+    }
+    let denom: f64 = 1.0f64
+    for _ in 0u8..scale {
+        denom = denom * 10.0f64
+    }
+    val.to_f64() / denom
+}
+
+// ============================================================================
+// Outer `RpcMessage.EncodedSchema` (fingerprint mode `0x21 a71fbf488612ff6b`)
+// ============================================================================
+
+/// RPC request identifier (`string | number` in Effect `RpcMessage.RequestIdSchema`).
+@derive(Eq, Hash, Show)
+pub enum RpcId {
+    Num(i64),
+    Str(str),
+}
+
+/// Header key/value pair carried on `RpcMessage.Request`.
+@derive(Eq, Show)
+pub struct RpcHeader {
+    pub key: str,
+    pub value: str,
+}
+
+/// Every transport-level message in Effect `RpcMessage.EncodedSchema`.
+@derive(Eq, Show)
+pub enum RpcMessage {
+    Request {
+        id: RpcId,
+        tag: str,
+        payload: Vec<u8>,
+        headers: Vec<RpcHeader>,
+        is_notification: bool,
+        discard: bool,
+        trace_id: Option<str>,
+        span_id: Option<str>,
+        sampled: Option<bool>,
+    },
+    Ack { request_id: RpcId },
+    Interrupt { request_id: RpcId },
+    Ping,
+    Eof,
+    Chunk { request_id: RpcId, values: Vec<u8> },
+    Exit { request_id: RpcId, exit: Vec<u8> },
+    Defect { defect: Vec<u8> },
+    Pong,
+}
+
+priv fn write_rpc_id(mut w: BinaryWriter, id: RpcId) {
+    let mark = w.begin_sized()
+    match id {
+        .Num(n) => {
+            // Positional union [Number, String] -> Number is pos 0 (K_NUMBER=4 < K_STRING=5).
+            w.uvarint(0u64)
+            w.sign_magnitude_i64(n)
+        }
+        .Str(s) => {
+            w.uvarint(1u64)
+            w.utf8(s)
+        }
+    }
+    w.end_sized(mark)
+}
+
+priv fn read_rpc_id(mut r: BinaryReader, src: [u8]) -> RpcId fails { BinaryError } {
+    let len = r.uvarint(src)?
+    let saved = r.enter(len)?
+    let pos = r.uvarint(src)?
+    let out: RpcId = if pos == 0u64 {
+        let num = r.read_number_value(src)?
+        .Num(num.to_i64())
+    } else if pos == 1u64 {
+        let s = r.read_utf8(src, r.remaining())?
+        .Str(s)
+    } else {
+        fail .InvalidTag { tag: pos }
+    }
+    r.ensure_done()?
+    r.exit(saved)
+    out
+}
+
+/// Encodes one `RpcMessage` as an exact fingerprinted Effect `SchemaBinary` frame.
+pub fn encode_rpc_message(msg: RpcMessage) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(128u64)
+    encode_rpc_message_into(mut w, msg)
+    w.into_vec()
+}
+
+/// Appends one `RpcMessage` frame into `w`.
+pub fn encode_rpc_message_into(mut w: BinaryWriter, msg: RpcMessage) {
+    let frame_mark = w.begin_sized()
+    w.byte(ENVELOPE_FINGERPRINT)
+    w.bytes(RPC_MESSAGE_FINGERPRINT)
+    match msg {
+        .Ack { request_id } => {
+            w.uvarint(RPC_POS_ACK)
+            write_rpc_id(mut w, request_id)
+        }
+        .Exit { request_id, exit } => {
+            w.uvarint(RPC_POS_EXIT)
+            // Field order sorted by fnv32: requestId (0x3675ee9f) < exit (0xcded1a85)
+            write_rpc_id(mut w, request_id)
+            w.sized_bytes(exit)
+        }
+        .Defect { defect } => {
+            w.uvarint(RPC_POS_DEFECT)
+            w.sized_bytes(defect)
+        }
+        .Ping => {
+            w.uvarint(RPC_POS_PING)
+        }
+        .Eof => {
+            w.uvarint(RPC_POS_EOF)
+        }
+        .Chunk { request_id, values } => {
+            w.uvarint(RPC_POS_CHUNK)
+            // Field order sorted by fnv32: values (0x34474c3b) < requestId (0x3675ee9f)
+            w.sized_bytes(values)
+            write_rpc_id(mut w, request_id)
+        }
+        .Pong => {
+            w.uvarint(RPC_POS_PONG)
+        }
+        .Interrupt { request_id } => {
+            w.uvarint(RPC_POS_INTERRUPT)
+            write_rpc_id(mut w, request_id)
+        }
+        .Request { id, tag, payload, headers, is_notification, discard, trace_id, span_id, sampled } => {
+            w.uvarint(RPC_POS_REQUEST)
+            // 1-byte optional presence bitmap across the 5 optional fields in fnv32 order:
+            // bit 0: spanId, bit 1: sampled, bit 2: traceId, bit 3: isNotification, bit 4: discard
+            let bitmap: u8 = 0u8
+            if span_id.is_some() { bitmap = bitmap | 1u8 }
+            if sampled.is_some() { bitmap = bitmap | 2u8 }
+            if trace_id.is_some() { bitmap = bitmap | 4u8 }
+            if is_notification { bitmap = bitmap | 8u8 }
+            if discard { bitmap = bitmap | 16u8 }
+            w.byte(bitmap)
+
+            // 1. spanId (optional Union[Undefined=0, String=1])
+            if span_id is .Some(s) {
+                let m = w.begin_sized()
+                w.uvarint(1u64)
+                w.utf8(s)
+                w.end_sized(m)
+            }
+            // 2. payload (required Uint8Array)
+            w.sized_bytes(payload)
+            // 3. id (required Union[Number=0, String=1])
+            write_rpc_id(mut w, id)
+            // 4. sampled (optional Union[Bool=0, Undefined=1])
+            if sampled is .Some(b) {
+                let m = w.begin_sized()
+                w.uvarint(0u64)
+                w.byte(if b { 1u8 } else { 0u8 })
+                w.end_sized(m)
+            }
+            // 5. tag (required String)
+            w.sized_str(tag)
+            // 6. traceId (optional Union[Undefined=0, String=1])
+            if trace_id is .Some(t) {
+                let m = w.begin_sized()
+                w.uvarint(1u64)
+                w.utf8(t)
+                w.end_sized(m)
+            }
+            // 7. headers (required Array<Tuple[String, String]>)
+            let hm = w.begin_sized()
+            w.uvarint(headers.len())
+            for h in headers {
+                let tm = w.begin_sized()
+                w.sized_str(h.key)
+                w.sized_str(h.value)
+                w.end_sized(tm)
+            }
+            w.end_sized(hm)
+            // 8. isNotification (optional Union[Literal(true)=0, Undefined=1])
+            if is_notification {
+                let m = w.begin_sized()
+                w.uvarint(0u64)
+                w.byte(1u8)
+                w.end_sized(m)
+            }
+            // 9. discard (optional Union[Literal(true)=0, Undefined=1])
+            if discard {
+                let m = w.begin_sized()
+                w.uvarint(0u64)
+                w.byte(1u8)
+                w.end_sized(m)
+            }
+        }
+    }
+    w.end_sized(frame_mark)
+}
+
+priv fn decode_optional_pos_str(mut r: BinaryReader, src: [u8]) -> Option<str> fails { BinaryError } {
+    let len = r.uvarint(src)?
+    let saved = r.enter(len)?
+    let pos = r.uvarint(src)?
+    let out: Option<str> = if pos == 0u64 {
+        .None
+    } else if pos == 1u64 {
+        .Some(r.read_utf8(src, r.remaining())?)
+    } else {
+        fail .InvalidTag { tag: pos }
+    }
+    r.ensure_done()?
+    r.exit(saved)
+    out
+}
+
+priv fn decode_optional_pos_bool(mut r: BinaryReader, src: [u8]) -> Option<bool> fails { BinaryError } {
+    let len = r.uvarint(src)?
+    let saved = r.enter(len)?
+    let pos = r.uvarint(src)?
+    let out: Option<bool> = if pos == 0u64 {
+        let b = r.byte(src)?
+        if b > 1u8 { fail .InvalidValue { expected: "bool" } }
+        .Some(b == 1u8)
+    } else if pos == 1u64 {
+        .None
+    } else {
+        fail .InvalidTag { tag: pos }
+    }
+    r.ensure_done()?
+    r.exit(saved)
+    out
+}
+
+/// Decodes one `RpcMessage` frame body (without the leading frame-length uvarint).
+pub fn decode_rpc_message_body(src: [u8]) -> RpcMessage fails { BinaryError } {
+    let r = BinaryReader.new(src)
+    let env = r.byte(src)?
+    if env != ENVELOPE_FINGERPRINT {
+        fail .InvalidEnvelope { got: env }
+    }
+    if r.remaining() < 8u64 {
+        fail .Truncated
+    }
+    for i in 0u64..8u64 {
+        if src[r.pos + i] != RPC_MESSAGE_FINGERPRINT[i] {
+            fail .FingerprintMismatch
+        }
+    }
+    r.pos = r.pos + 8u64
+
+    let pos = r.uvarint(src)?
+    let msg: RpcMessage = if pos == RPC_POS_ACK {
+        let request_id = read_rpc_id(mut r, src)?
+        .Ack { request_id }
+    } else if pos == RPC_POS_EXIT {
+        let request_id = read_rpc_id(mut r, src)?
+        let exit = r.read_sized_bytes(src)?
+        .Exit { request_id, exit }
+    } else if pos == RPC_POS_DEFECT {
+        let defect = r.read_sized_bytes(src)?
+        .Defect { defect }
+    } else if pos == RPC_POS_PING {
+        .Ping
+    } else if pos == RPC_POS_EOF {
+        .Eof
+    } else if pos == RPC_POS_CHUNK {
+        let values = r.read_sized_bytes(src)?
+        let request_id = read_rpc_id(mut r, src)?
+        .Chunk { request_id, values }
+    } else if pos == RPC_POS_PONG {
+        .Pong
+    } else if pos == RPC_POS_INTERRUPT {
+        let request_id = read_rpc_id(mut r, src)?
+        .Interrupt { request_id }
+    } else if pos == RPC_POS_REQUEST {
+        let bitmap = r.byte(src)?
+        let span_id: Option<str> = if (bitmap & 1u8) != 0u8 {
+            decode_optional_pos_str(mut r, src)?
+        } else {
+            .None
+        }
+        let payload = r.read_sized_bytes(src)?
+        let id = read_rpc_id(mut r, src)?
+        let sampled: Option<bool> = if (bitmap & 2u8) != 0u8 {
+            decode_optional_pos_bool(mut r, src)?
+        } else {
+            .None
+        }
+        let tag = r.read_sized_str(src)?
+        let trace_id: Option<str> = if (bitmap & 4u8) != 0u8 {
+            decode_optional_pos_str(mut r, src)?
+        } else {
+            .None
+        }
+        // headers: sized Array<Tuple[String, String]>
+        let hlen = r.uvarint(src)?
+        let hsaved = r.enter(hlen)?
+        let hcount = r.uvarint(src)?
+        let headers: Vec<RpcHeader> = Vec.with_capacity(hcount)
+        for _ in 0u64..hcount {
+            let tlen = r.uvarint(src)?
+            let tsaved = r.enter(tlen)?
+            let key = r.read_sized_str(src)?
+            let value = r.read_sized_str(src)?
+            r.ensure_done()?
+            r.exit(tsaved)
+            headers.push(RpcHeader { key, value })
+        }
+        r.ensure_done()?
+        r.exit(hsaved)
+
+        let is_notification: bool = if (bitmap & 8u8) != 0u8 {
+            decode_optional_pos_bool(mut r, src)? ?? false
+        } else {
+            false
+        }
+        let discard: bool = if (bitmap & 16u8) != 0u8 {
+            decode_optional_pos_bool(mut r, src)? ?? false
+        } else {
+            false
+        }
+        .Request {
+            id,
+            tag,
+            payload,
+            headers,
+            is_notification,
+            discard,
+            trace_id,
+            span_id,
+            sampled,
+        }
+    } else {
+        fail .InvalidTag { tag: pos }
+    }
+    r.ensure_done()?
+    msg
+}
+
+/// Decodes one complete length-prefixed `RpcMessage` frame.
+pub fn decode_rpc_message(frame: [u8]) -> RpcMessage fails { BinaryError } {
+    let r = BinaryReader.new(frame)
+    let flen = r.uvarint(frame)?
+    if flen == 0u64 {
+        fail .InvalidValue { expected: "nonzero frame length" }
+    }
+    let body_start = r.pos
+    if flen != r.end - body_start {
+        fail .LeftoverBytes { remaining: r.end - body_start }
+    }
+    decode_rpc_message_body(frame[body_start..(body_start + flen)])?
+}
+
+/// Streaming TCP frame parser matching Effect `SchemaBinary.parser(RpcMessage.EncodedSchema)`.
+pub struct FrameParser {
+    pub buf: std.bytes.Bytes,
+    pub max_frame_size: u64,
+}
+
+pub fn FrameParser.new(max_frame_size: u64) -> FrameParser {
+    FrameParser {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        max_frame_size,
+    }
+}
+
+pub fn FrameParser.default() -> FrameParser {
+    FrameParser.new(DEFAULT_MAX_FRAME_SIZE)
+}
+
+/// Feeds an arbitrary TCP chunk and returns all complete decoded `RpcMessage`s.
+pub fn FrameParser.feed(mut p: FrameParser, chunk: [u8]) -> Vec<RpcMessage> fails { BinaryError } {
+    if chunk.len() > 0u64 {
+        p.buf.push_bytes(chunk)
+    }
+    let out: Vec<RpcMessage> = []
+    let pos: u64 = 0u64
+    let total = p.buf.len()
+    let data = p.buf.view_of()
+    while pos < total {
+        // Peek varint length without consuming incomplete header.
+        let flen: u64 = 0u64
+        let shift: u64 = 0u64
+        let header_len: u64 = 0u64
+        let buffered = total - pos
+        let limit = if buffered < 10u64 { buffered } else { 10u64 }
+        for i in 0u64..limit {
+            let b = data[pos + i]
+            if i == 9u64 && b > 1u8 {
+                fail .InvalidVarint
+            }
+            flen = flen | ((b & 0x7fu8).to_u64() << shift)
+            if (b & 0x80u8) == 0u8 {
+                header_len = i + 1u64
+                break
+            }
+            shift = shift + 7u64
+        }
+        if header_len == 0u64 {
+            if buffered >= 10u64 {
+                fail .InvalidVarint
+            }
+            break
+        }
+        if flen == 0u64 {
+            fail .InvalidValue { expected: "nonzero frame length" }
+        }
+        if flen > p.max_frame_size {
+            fail .FrameTooLarge { len: flen, max: p.max_frame_size }
+        }
+        if header_len + flen > buffered {
+            break
+        }
+        let body_start = pos + header_len
+        let msg = decode_rpc_message_body(data[body_start..(body_start + flen)])?
+        out.push(msg)
+        pos = body_start + flen
+    }
+    if pos > 0u64 {
+        p.buf.consume(pos)
+    }
+    out
+}
+
+test "fnv32 and sentinel_tag match Effect 4.2.1 oracle" {
+    assert field_id("_tag") == 0x7289_ae0eu32
+    assert field_id("requestId") == 0x3675_ee9fu32
+    assert field_id("address") == 0x2c6a_2953u32
+    assert field_id("shardId") == 0xb2ad_1a66u32
+    assert field_id("entityType") == 0x69c9_c5bau32
+    assert field_id("entityId") == 0x8169_3677u32
+    assert field_id("persisted") == 0x5387_abc2u32
+    assert field_id("envelope") == 0xfa10_a755u32
+    assert sentinel_tag("_tag", "Request") == 0xcb86_aa06u32
+    assert sentinel_tag("_tag", "AckChunk") == 0xdf27_6e70u32
+    assert sentinel_tag("_tag", "Interrupt") == 0xda36_384au32
+    assert sentinel_tag("_tag", "WithExit") == 0xce2f_61a2u32
+    assert sentinel_tag("_tag", "EntityNotAssignedToRunner") == 0x04e9_188au32
+    assert sentinel_tag("_tag", "MailboxFull") == 0xe19d_728eu32
+    assert sentinel_tag("_tag", "AlreadyProcessingMessage") == 0x03f3_9548u32
+}
+
+test "outer RpcMessage frames match Effect 4.2.1 hex byte-for-byte" {
+    assert std.enc.hex_str(encode_rpc_message(.Ping)) == "0a21a71fbf488612ff6b03"
+    assert std.enc.hex_str(encode_rpc_message(.Pong)) == "0a21a71fbf488612ff6b06"
+    assert std.enc.hex_str(encode_rpc_message(.Eof)) == "0a21a71fbf488612ff6b04"
+    assert std.enc.hex_str(encode_rpc_message(.Ack { request_id: .Num(42i64) })) == "0d21a71fbf488612ff6b00020054"
+    assert std.enc.hex_str(encode_rpc_message(.Interrupt { request_id: .Num(42i64) })) == "0d21a71fbf488612ff6b08020054"
+    assert std.enc.hex_str(encode_rpc_message(.Defect { defect: [6u8] })) == "0c21a71fbf488612ff6b020106"
+    assert std.enc.hex_str(encode_rpc_message(.Exit { request_id: .Num(7i64), exit: [4u8, 5u8] })) == "1021a71fbf488612ff6b0102000e020405"
+    assert std.enc.hex_str(encode_rpc_message(.Chunk { request_id: .Num(7i64), values: [9u8, 8u8, 7u8] })) == "1121a71fbf488612ff6b050309080702000e"
+
+    let req1 = RpcMessage.Request {
+        id: .Num(0i64),
+        tag: "Ping",
+        payload: [1u8, 2u8],
+        headers: [RpcHeader { key: "a", value: "b" }],
+        is_notification: false,
+        discard: false,
+        trace_id: .None,
+        span_id: .None,
+        sampled: .None,
+    }
+    let enc1 = encode_rpc_message(req1)
+    assert std.enc.hex_str(enc1) == "1d21a71fbf488612ff6b07000201020200000450696e6706010401610162"
+    let dec1 = decode_rpc_message(enc1)?
+    assert dec1 == req1
+
+    let req2 = RpcMessage.Request {
+        id: .Str("req-1"),
+        tag: "Ping",
+        payload: [],
+        headers: [],
+        is_notification: true,
+        discard: true,
+        trace_id: .Some("t"),
+        span_id: .Some("s"),
+        sampled: .Some(true),
+    }
+    let enc2 = encode_rpc_message(req2)
+    assert std.enc.hex_str(enc2) == "2921a71fbf488612ff6b071f0201730006017265712d310200010450696e670201740100020001020001"
+    let dec2 = decode_rpc_message(enc2)?
+    assert dec2 == req2
+}
+
+test "FrameParser handles split 1-byte TCP chunks and coalesced multi-frame reads" {
+    let f1 = encode_rpc_message(.Ping)
+    let f2 = encode_rpc_message(.Ack { request_id: .Num(42i64) })
+    let f3 = encode_rpc_message(.Pong)
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(f1)
+    combined.push_bytes(f2)
+    combined.push_bytes(f3)
+
+    // Coalesced single feed
+    let p_all = FrameParser.default()
+    let msgs_all = p_all.feed(combined.view_of())?
+    assert msgs_all.len() == 3u64
+    assert msgs_all[0] == .Ping
+    assert msgs_all[1] == .Ack { request_id: .Num(42i64) }
+    assert msgs_all[2] == .Pong
+
+    // 1-byte-at-a-time fragmented feed
+    let p_frag = FrameParser.default()
+    let collected: Vec<RpcMessage> = []
+    let raw = combined.view_of()
+    for i in 0u64..raw.len() {
+        let got = p_frag.feed(raw[i..(i + 1u64)])?
+        Vec.append_move(mut collected, move got)
+    }
+    assert collected.len() == 3u64
+    assert collected[0] == .Ping
+    assert collected[1] == .Ack { request_id: .Num(42i64) }
+    assert collected[2] == .Pong
+}

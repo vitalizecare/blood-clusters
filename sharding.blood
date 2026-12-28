@@ -1,0 +1,1524 @@
+namespace blood_cluster
+
+/// Configuration for a Blood Effect Cluster runner, matching Effect's `ShardingConfig`.
+pub struct ShardingConfig {
+    pub address: RunnerAddress,
+    pub groups: Vec<str>,
+    pub weight: f64 = 1.0f64,
+    pub shards_per_group: i32 = 300i32,
+    pub shard_lock_refresh_ms: i64 = 10_000i64,
+    pub shard_lock_expiration_ms: i64 = 35_000i64,
+    pub refresh_assignments_ms: i64 = 5_000i64,
+    pub assignment_refresh_cooldown_ms: i64 = 250i64,
+    pub demand_pickup_interval_ms: i64 = 50i64,
+    pub entity_mailbox_capacity: u64 = 1024u64,
+    pub max_resident_entities: u64 = 10_000u64,
+}
+
+/// Outcome of handling a unary entity RPC (`Effect`).
+@derive(Eq, Show)
+pub enum EntityEffectOutcome {
+    /// Raw SchemaBinary body of the RPC success schema (NOT framed with `0x20`).
+    Success { body: Vec<u8> },
+    /// Raw SchemaBinary body of the RPC error schema (NOT framed with `0x20`).
+    Fail { error_body: Vec<u8> },
+    /// Untyped defect message (encoded as `Schema.Defect()`).
+    Die { message: str },
+    /// Interrupted before completion.
+    Interrupt,
+}
+
+/// Terminal outcome of a streaming entity RPC (`Stream`).
+@derive(Eq, Show)
+pub enum EntityStreamOutcome {
+    /// Stream completed normally (`Exit.void`).
+    Done,
+    /// Stream failed with typed entity error (raw SchemaBinary error body).
+    Fail { error_body: Vec<u8> },
+    /// Stream died with defect message.
+    Die { message: str },
+    /// Stream interrupted by client or shard handoff.
+    Interrupt,
+}
+
+/// Frame routed from a worker task back to the TCP reactor for a specific connection slot.
+pub struct OutboundFrame {
+    pub conn_id: u64,
+    pub data: Vec<u8>,
+}
+
+/// Backpressure-aware sink handed to `EntityDispatch.handle_stream`.
+/// Each `emit_chunk` writes a framed `RpcMessage.Chunk([Reply.Chunk])` and awaits
+/// the peer's `RpcMessage.Ack`, waking immediately on client `Interrupt` or shard handoff.
+pub linear struct StreamReplySink {
+    conn_id: u64,
+    out: std.sync.Sink<OutboundFrame>,
+    waker: std.sys.Waker,
+    ack_rx: std.sync.Channel<()>,
+    cancel: std.tasks.CancelSource,
+    sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    rpc_id: RpcId,
+    request_id: i64,
+    sequence: i32,
+}
+
+pub fn StreamReplySink.new(
+    conn_id: u64,
+    move out: std.sync.Sink<OutboundFrame>,
+    move waker: std.sys.Waker,
+    move ack_rx: std.sync.Channel<()>,
+    move cancel: std.tasks.CancelSource,
+    move sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    move rpc_id: RpcId,
+    request_id: i64,
+) -> StreamReplySink {
+    StreamReplySink {
+        conn_id,
+        out: move out,
+        waker: move waker,
+        ack_rx: move ack_rx,
+        cancel: move cancel,
+        sharding: move sharding,
+        rpc_id: move rpc_id,
+        request_id,
+        sequence: 0i32,
+    }
+}
+
+/// Releases all linear handles owned by `StreamReplySink`.
+pub fn StreamReplySink.close(move s: StreamReplySink) {
+    let StreamReplySink { out, waker, ack_rx, cancel, sharding, .. } = move s
+    std.sync.Sink.release(move out)
+    std.sys.Waker.release(move waker)
+    std.sync.Channel.release(move ack_rx)
+    std.tasks.CancelSource.close(move cancel)
+    sharding_release(move sharding)
+}
+
+/// Emits one streaming chunk batch (`Reply.Chunk`) and waits for the peer's `RpcMessage.Ack`.
+/// Returns `false` if the stream was cancelled or the connection closed.
+pub fn StreamReplySink.emit_chunk(
+    mut s: StreamReplySink,
+    element_bodies: Vec<Vec<u8>>,
+    inline_elements: bool,
+) -> bool needs { std.sys.Clock } {
+    if s.cancel.is_cancelled() {
+        return false
+    }
+    let reply_id = sharding_next_snowflake(s.sharding)
+    let seq = s.sequence
+    s.sequence = seq + 1i32
+    let reply_frame = encode_reply_chunk(s.request_id, reply_id, seq, element_bodies, inline_elements)
+    let chunk_payload = encode_runner_stream_chunk([reply_frame])
+    let wire_frame = encode_rpc_message(.Chunk {
+        request_id: s.rpc_id.clone(),
+        values: chunk_payload,
+    })
+    match s.out.try_send(OutboundFrame { conn_id: s.conn_id, data: move wire_frame }) {
+        .Ok(()) => s.waker.wake()
+        .Err(_) => return false
+    }
+    // Wait for RpcMessage.Ack from the peer; closing ack_rx on Interrupt/disconnect wakes immediately.
+    loop () {
+        if s.cancel.is_cancelled() {
+            return false
+        }
+        match s.ack_rx.recv_timeout(20_000_000u64) {
+            .Ok(()) => return !s.cancel.is_cancelled()
+            .Err(.Timeout) => continue()
+            .Err(.Closed) => return false
+        }
+    }
+}
+
+/// Sends the terminal `Reply.WithExit` chunk and final `RpcMessage.Exit(void)` for a stream.
+pub fn StreamReplySink.finish(move s: StreamReplySink, outcome: EntityStreamOutcome) needs { std.sys.Clock } {
+    let StreamReplySink { conn_id, out, waker, ack_rx, cancel, sharding, rpc_id, request_id, .. } = move s
+    let reply_id = sharding_next_snowflake(sharding)
+    let reply_frame: Vec<u8> = match outcome {
+        .Done => encode_reply_with_exit_success(request_id, reply_id, [])
+        .Fail { error_body } => encode_reply_with_exit_fail(request_id, reply_id, error_body)
+        .Die { message } => encode_reply_with_exit_die(request_id, reply_id, message)
+        .Interrupt => encode_reply_with_exit_interrupt(request_id, reply_id)
+    }
+    let chunk_payload = encode_runner_stream_chunk([reply_frame])
+    let chunk_wire = encode_rpc_message(.Chunk {
+        request_id: rpc_id.clone(),
+        values: chunk_payload,
+    })
+    let _ = out.try_send(OutboundFrame { conn_id, data: move chunk_wire })
+    let exit_wire = encode_rpc_message(.Exit {
+        request_id: rpc_id,
+        exit: encode_runner_void_exit_ok(),
+    })
+    let _ = out.try_send(OutboundFrame { conn_id, data: move exit_wire })
+    waker.wake()
+    std.sync.Sink.release(move out)
+    std.sys.Waker.release(move waker)
+    std.sync.Channel.release(move ack_rx)
+    std.tasks.CancelSource.close(move cancel)
+    sharding_release(move sharding)
+}
+
+/// Entity implementation service provided by applications running on `blood_cluster`.
+/// Because `EntityDispatch` is a Blood `shareable service`, calls dispatch statically
+/// across `std.tasks.PoolTasks` worker threads with zero boxed-closure overhead.
+/// Result of executing a `@ClusterSchema.Persisted` entity request:
+/// carries BOTH the Effect 4.2.1 JSON exit string (for `cluster_replies`)
+/// AND the SchemaBinary `EntityEffectOutcome` (for immediate TCP reply on live `Effect(persisted: true)`).
+pub struct PersistedOutcome {
+    pub exit_json: str,
+    pub binary: EntityEffectOutcome,
+}
+
+pub shareable service EntityDispatch {
+    fn handle_effect(req: PartialRequest, cancel: std.tasks.CancelToken) -> EntityEffectOutcome;
+    fn open_stream(req: PartialRequest) -> StreamMode;
+    fn handle_stream(req: PartialRequest, mut sink: StreamReplySink, cancel: std.tasks.CancelToken) -> EntityStreamOutcome;
+    fn handle_persisted(msg: PersistedMessage) -> PersistedOutcome;
+    fn handle_notify(env: Envelope);
+    fn on_entity_shutdown(addr: EntityAddress);
+}
+
+// ============================================================================
+// Linear Resource Slabs (O(1) handle storage indexed by u64 inside Discard Maps)
+// ============================================================================
+
+/// Slab storing linear `Sink<()>` handles indexed by `u64` slot IDs.
+pub linear struct SinkSlab {
+    slots: Vec<Option<std.sync.Sink<()>>>,
+    free: Vec<u64>,
+}
+
+pub fn SinkSlab.new() -> SinkSlab {
+    SinkSlab {
+        slots: Vec.new_linear<Option<std.sync.Sink<()>>>(),
+        free: [],
+    }
+}
+
+pub fn SinkSlab.insert(mut slab: SinkSlab, move s: std.sync.Sink<()>) -> u64 {
+    if (try slab.free.pop()).ok() is .Some(idx) {
+        let old = std.mem.replace(mut slab.slots[idx], .Some(move s))
+        match move old {
+            .Some(prev) => std.sync.Sink.release(move prev)
+            .None => ()
+        }
+        return idx
+    }
+    let idx = slab.slots.len_linear()
+    slab.slots.push_linear(.Some(move s))
+    idx
+}
+
+pub fn SinkSlab.send(slab: SinkSlab, idx: u64) {
+    if idx < slab.slots.len_linear() {
+        let view_slots = slab.slots.view_linear()
+        if view_slots[idx] is .Some(s) {
+            let _ = s.try_send(())
+        }
+    }
+}
+
+pub fn SinkSlab.close_and_remove(mut slab: SinkSlab, idx: u64) {
+    if idx < slab.slots.len_linear() {
+        let old = std.mem.replace(mut slab.slots[idx], .None)
+        match move old {
+            .Some(s) => {
+                std.sync.Sink.close(s)
+                std.sync.Sink.release(move s)
+                slab.free.push(idx)
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn SinkSlab.release_slot(mut slab: SinkSlab, idx: u64) {
+    if idx < slab.slots.len_linear() {
+        let old = std.mem.replace(mut slab.slots[idx], .None)
+        match move old {
+            .Some(s) => {
+                std.sync.Sink.release(move s)
+                slab.free.push(idx)
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn SinkSlab.close_all(move slab: SinkSlab) {
+    let SinkSlab { slots, .. } = move slab
+    Vec.drain_with(move slots) { move opt =>
+        match move opt {
+            .Some(s) => {
+                std.sync.Sink.close(s)
+                std.sync.Sink.release(move s)
+            }
+            .None => ()
+        }
+    }
+}
+
+/// Slab storing linear `CancelSource` handles indexed by `u64` slot IDs.
+pub linear struct CancelSlab {
+    slots: Vec<Option<std.tasks.CancelSource>>,
+    free: Vec<u64>,
+}
+
+pub fn CancelSlab.new() -> CancelSlab {
+    CancelSlab {
+        slots: Vec.new_linear<Option<std.tasks.CancelSource>>(),
+        free: [],
+    }
+}
+
+pub fn CancelSlab.insert(mut slab: CancelSlab, move c: std.tasks.CancelSource) -> u64 {
+    if (try slab.free.pop()).ok() is .Some(idx) {
+        let old = std.mem.replace(mut slab.slots[idx], .Some(move c))
+        match move old {
+            .Some(prev) => std.tasks.CancelSource.close(move prev)
+            .None => ()
+        }
+        return idx
+    }
+    let idx = slab.slots.len_linear()
+    slab.slots.push_linear(.Some(move c))
+    idx
+}
+
+pub fn CancelSlab.cancel_slot(slab: CancelSlab, idx: u64) {
+    if idx < slab.slots.len_linear() {
+        let view_slots = slab.slots.view_linear()
+        if view_slots[idx] is .Some(c) {
+            c.cancel()
+        }
+    }
+}
+
+pub fn CancelSlab.cancel_and_remove(mut slab: CancelSlab, idx: u64) {
+    if idx < slab.slots.len_linear() {
+        let old = std.mem.replace(mut slab.slots[idx], .None)
+        match move old {
+            .Some(c) => {
+                c.cancel()
+                std.tasks.CancelSource.close(move c)
+                slab.free.push(idx)
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn CancelSlab.remove(mut slab: CancelSlab, idx: u64) {
+    if idx < slab.slots.len_linear() {
+        let old = std.mem.replace(mut slab.slots[idx], .None)
+        match move old {
+            .Some(c) => {
+                std.tasks.CancelSource.close(move c)
+                slab.free.push(idx)
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn CancelSlab.close_all(move slab: CancelSlab) {
+    let CancelSlab { slots, .. } = move slab
+    Vec.drain_with(move slots) { move opt =>
+        match move opt {
+            .Some(c) => {
+                c.cancel()
+                std.tasks.CancelSource.close(move c)
+            }
+            .None => ()
+        }
+    }
+}
+
+// ============================================================================
+// Shard-Indexed Entity Registry + Sharding Runtime
+// Incorporates upstream Effect PR #12488 (shard-indexed shutdown) and #12489
+// (per-shard lock waiters, rate-limited early refresh, demand-driven pickup).
+// ============================================================================
+
+priv struct EntityEntry {
+    address: EntityAddress,
+    shard_key: str,
+    in_flight: u64,
+    closing: bool,
+    req_cancel_ids: Vec<u64>,
+    ack_sink_ids: Vec<u64>,
+    close_waiter_ids: Vec<u64>,
+}
+
+pub linear struct ShardingInner {
+    config: ShardingConfig,
+    machine_id: i32,
+    sf_last_ts_ms: i64,
+    sf_seq: i32,
+    is_started: bool,
+    is_shutdown: bool,
+    rings: Map<str, HashRing>,
+    assignments: Map<str, RunnerAddress>,
+    self_shards: Set<str>,
+    acquired_shards: Set<str>,
+    releasing_shards: Set<str>,
+    // Linear resource slabs (u64 indices live in Discard Maps below).
+    sinks: SinkSlab,
+    cancels: CancelSlab,
+    wakeup: std.sync.Sink<()>,
+    wakeup_rx: Option<std.sync.Channel<()>>,
+    // Per-shard lock waiters (#12489): only waiters on that specific shard wake when it locks.
+    shard_waiters: Map<str, Vec<u64>>,
+    // Shard-indexed resident entities (#12488): O(entities_in_shard) shutdown.
+    entities: Map<str, EntityEntry>,
+    entities_by_shard: Map<str, Vec<str>>,
+    // Active request cancel slot IDs keyed by Envelope.request_id (for Envelope.Interrupt).
+    active_requests: Map<i64, u64>,
+    // Non-blocking reactor pub/sub stream hub (0 worker threads per open viewer).
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    // Coalesced early assignment refresh state (#12489).
+    last_refresh_ns: u64,
+    refresh_requested: bool,
+    pickup_requested: bool,
+}
+
+priv fn release_sharding_inner(move st: ShardingInner) {
+    let ShardingInner { sinks, cancels, wakeup, wakeup_rx, pubsub, .. } = move st
+    std.sync.Sink.release(move wakeup)
+    match move wakeup_rx {
+        .Some(ch) => std.sync.Channel.release(move ch)
+        .None => ()
+    }
+    SinkSlab.close_all(move sinks)
+    CancelSlab.close_all(move cancels)
+    pubsub_hub_release(move pubsub)
+}
+
+/// Creates a new thread-safe handle to a Blood Effect Cluster `Sharding` runtime.
+pub fn sharding_new(move config: ShardingConfig) -> std.sync.Shared<std.sync.Mutex<ShardingInner>> {
+    let wake_ch = std.sync.Channel.new<()>(64u64)
+    let wake_sink = wake_ch.sink()
+    std.sync.Shared.new_mutex(ShardingInner {
+        config: move config,
+        machine_id: 0i32,
+        sf_last_ts_ms: SNOWFLAKE_EPOCH_MS,
+        sf_seq: 0i32,
+        is_started: false,
+        is_shutdown: false,
+        rings: Map.new(),
+        assignments: Map.new(),
+        self_shards: Set.new(),
+        acquired_shards: Set.new(),
+        releasing_shards: Set.new(),
+        sinks: SinkSlab.new(),
+        cancels: CancelSlab.new(),
+        wakeup: move wake_sink,
+        wakeup_rx: .Some(move wake_ch),
+        shard_waiters: Map.new(),
+        entities: Map.new(),
+        entities_by_shard: Map.new(),
+        active_requests: Map.new(),
+        pubsub: pubsub_hub_new(),
+        last_refresh_ns: 0u64,
+        refresh_requested: false,
+        pickup_requested: false,
+    })
+}
+
+/// Returns a shared handle to this runner's non-blocking `PubSubHub`.
+pub fn sharding_pubsub_hub(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+) -> std.sync.Shared<std.sync.Mutex<PubSubHubInner>> {
+    std.sync.Shared.with_mutex(s) { st => st.pubsub.share() }
+}
+
+pub fn sharding_release(move s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) {
+    std.sync.Shared.release_mutex_with(move s) { move st =>
+        release_sharding_inner(move st)
+    }
+}
+
+pub fn sharding_next_snowflake(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) -> i64 needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    std.sync.Shared.with_mutex(s) { mut st =>
+        let ts = if now_ms > st.sf_last_ts_ms { now_ms } else { st.sf_last_ts_ms }
+        if ts == st.sf_last_ts_ms {
+            st.sf_seq = st.sf_seq + 1i32
+            if st.sf_seq >= 4096i32 {
+                st.sf_seq = 0i32
+                ts = ts + 1i64
+            }
+        } else {
+            st.sf_seq = 0i32
+        }
+        st.sf_last_ts_ms = ts
+        make_snowflake(ts, st.machine_id, st.sf_seq)
+    }
+}
+
+pub fn sharding_get_shard_id(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>, entity_id: str, group: str) -> ShardId {
+    let spg = std.sync.Shared.with_mutex(s) { st => st.config.shards_per_group }
+    ShardId {
+        group: group.clone(),
+        id: shard_index_for_entity(entity_id, spg),
+    }
+}
+
+pub fn sharding_is_started(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) -> bool {
+    std.sync.Shared.with_mutex(s) { st => st.is_started }
+}
+
+pub fn sharding_set_port(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>, port: i32) {
+    std.sync.Shared.with_mutex(s) { mut st =>
+        st.config.address.port = port
+    }
+}
+
+pub fn sharding_acquired_shard_count(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) -> u64 {
+    std.sync.Shared.with_mutex(s) { st => st.acquired_shards.len() }
+}
+
+pub fn sharding_assigned_shard_count(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) -> u64 {
+    std.sync.Shared.with_mutex(s) { st => st.self_shards.len() }
+}
+
+pub fn sharding_resident_entity_count(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) -> u64 {
+    std.sync.Shared.with_mutex(s) { st => st.entities.len() }
+}
+
+pub fn sharding_owner_for_shard(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>, shard: ShardId) -> Option<RunnerAddress> {
+    let key = shard.to_key()
+    std.sync.Shared.with_mutex(s) { st =>
+        match st.assignments.get_view(key) {
+            .Some(addr) => .Some(addr.to_owned())
+            .None => .None
+        }
+    }
+}
+
+priv fn entity_key(addr: EntityAddress) -> str {
+    "${addr.entity_type}\x00${addr.entity_id}"
+}
+
+priv fn wake_shard_waiters_locked(mut st: ShardingInner, shard_key: str) {
+    if st.shard_waiters.remove(shard_key) is .Some(ids) {
+        for idx in ids {
+            st.sinks.close_and_remove(idx)
+        }
+    }
+}
+
+priv fn wake_all_shard_waiters_locked(mut st: ShardingInner) {
+    let entries = std.mem.take(mut st.shard_waiters).into_entries()
+    for pair in entries {
+        let (_, ids) = pair
+        for idx in ids {
+            st.sinks.close_and_remove(idx)
+        }
+    }
+}
+
+/// Registers this runner with `RunnerStorage`, computes initial HashRing assignments,
+/// and acquires all assigned shards in a single batched round-trip.
+pub fn sharding_start(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) needs { RunnerStorage, EntityDispatch, std.sys.Clock } fails { StorageError } {
+    let runner = std.sync.Shared.with_mutex(s) { st =>
+        Runner {
+            address: st.config.address.clone(),
+            groups: st.config.groups.clone(),
+            weight: st.config.weight,
+        }
+    }
+    let mid = RunnerStorage.register(runner, true)?
+    std.sync.Shared.with_mutex(s) { mut st =>
+        st.machine_id = mid & 0x3ffi32
+    }
+    let _ = sharding_refresh_assignments(s)?
+    sharding_sync_locks(s)?
+    std.sync.Shared.with_mutex(s) { mut st =>
+        st.is_started = true
+    }
+}
+
+/// Refreshes runner membership from `RunnerStorage` and recomputes HashRing shard assignments
+/// for every group this runner serves. Returns `true` if `self_shards` changed.
+pub fn sharding_refresh_assignments(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) -> bool needs { RunnerStorage, std.sys.Clock } fails { StorageError } {
+    let entries = RunnerStorage.get_runners()?
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(s) { mut st =>
+        st.last_refresh_ns = now
+        st.refresh_requested = false
+        let self_key = st.config.address.to_key()
+        let spg = st.config.shards_per_group.to_u64()
+
+        let new_rings: Map<str, HashRing> = Map.new()
+        let addr_by_key: Map<str, RunnerAddress> = Map.new()
+        for entry in entries {
+            if !entry.healthy {
+                continue
+            }
+            let rkey = entry.runner.address.to_key()
+            addr_by_key.insert(rkey.clone(), entry.runner.address.clone())
+            for g in entry.runner.groups {
+                let ring = match new_rings.remove(g) {
+                    .Some(existing) => existing
+                    .None => HashRing.default()
+                }
+                ring.add(rkey.clone(), entry.runner.weight)
+                new_rings.insert(g.clone(), ring)
+            }
+        }
+
+        let new_assignments: Map<str, RunnerAddress> = Map.new()
+        let new_self_shards: Set<str> = Set.new()
+        new_rings.for_each { group, ring =>
+            if ring.get_shards(spg) is .Some(owners) {
+                for idx in 0u64..owners.len() {
+                    let owner_key = owners[idx]
+                    let sid_num = (idx + 1u64).to_i32()
+                    let skey = "$group:$sid_num"
+                    if addr_by_key.get_view(owner_key) is .Some(owner_addr) {
+                        new_assignments.insert(skey.clone(), owner_addr.to_owned())
+                    }
+                    if owner_key == self_key {
+                        let _ = new_self_shards.insert(skey)
+                    }
+                }
+            }
+        }
+
+        let changed = new_self_shards.len() != st.self_shards.len()
+        let dropped: Vec<str> = []
+        for old_k in st.self_shards.items_view() {
+            if !new_self_shards.contains(old_k) {
+                changed = true
+                dropped.push(old_k.clone())
+            }
+        }
+        if !changed {
+            for new_k in new_self_shards.items_view() {
+                if !st.self_shards.contains(new_k) {
+                    changed = true
+                    break
+                }
+            }
+        }
+        st.rings = new_rings
+        st.assignments = new_assignments
+        st.self_shards = new_self_shards
+        for k in dropped {
+            wake_shard_waiters_locked(mut st, k)
+        }
+        changed
+    }
+}
+
+/// Synchronizes acquired shard locks with `self_shards`.
+pub fn sharding_sync_locks(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) needs { RunnerStorage, EntityDispatch, std.sys.Clock } fails { StorageError } {
+    let (self_addr, to_release, to_acquire) = std.sync.Shared.with_mutex(s) { mut st =>
+        st.pickup_requested = false
+        let rel: Vec<str> = []
+        for skey in st.acquired_shards.items_view() {
+            if st.is_shutdown || !st.self_shards.contains(skey) {
+                rel.push(skey.clone())
+            }
+        }
+        for skey in rel {
+            let _ = st.acquired_shards.remove(skey)
+            let _ = st.releasing_shards.insert(skey.clone())
+            wake_shard_waiters_locked(mut st, skey)
+        }
+        let acq: Vec<ShardId> = []
+        if !st.is_shutdown {
+            for skey in st.self_shards.items_view() {
+                if !st.acquired_shards.contains(skey) && !st.releasing_shards.contains(skey) {
+                    let parsed: Option<ShardId> = try { .Some(ShardId.from_key(skey)?) } catch { _ => .None }
+                    if parsed is .Some(sid) {
+                        acq.push(sid)
+                    }
+                }
+            }
+        }
+        (st.config.address.clone(), rel, acq)
+    }
+
+    for skey in to_release {
+        sharding_interrupt_shard_entities(s, skey)
+        let parsed: Option<ShardId> = try { .Some(ShardId.from_key(skey)?) } catch { _ => .None }
+        if parsed is .Some(sid) {
+            let _ = try { RunnerStorage.release(self_addr.clone(), sid)? } catch { _ => () }
+        }
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let _ = st.releasing_shards.remove(skey)
+        }
+    }
+
+    if to_acquire.len() > 0u64 {
+        let locked = RunnerStorage.acquire(self_addr, to_acquire)?
+        std.sync.Shared.with_mutex(s) { mut st =>
+            for sid in locked {
+                let skey = sid.to_key()
+                if !st.is_shutdown && st.self_shards.contains(skey) {
+                    let _ = st.acquired_shards.insert(skey.clone())
+                }
+                wake_shard_waiters_locked(mut st, skey)
+            }
+        }
+    }
+}
+
+/// Refreshes runner heartbeat and all currently held shard leases.
+pub fn sharding_refresh_leases(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) needs { RunnerStorage, EntityDispatch, std.sys.Clock } fails { StorageError } {
+    let (runner, self_addr, held) = std.sync.Shared.with_mutex(s) { st =>
+        let list: Vec<ShardId> = []
+        for skey in st.acquired_shards.items_view() {
+            let parsed: Option<ShardId> = try { .Some(ShardId.from_key(skey)?) } catch { _ => .None }
+            if parsed is .Some(sid) {
+                list.push(sid)
+            }
+        }
+        (
+            Runner {
+                address: st.config.address.clone(),
+                groups: st.config.groups.clone(),
+                weight: st.config.weight,
+            },
+            st.config.address.clone(),
+            list,
+        )
+    }
+    let _ = RunnerStorage.register(runner, true)?
+    let kept_list = RunnerStorage.refresh(self_addr, held.clone())?
+    let kept_set: Set<str> = Set.new()
+    for sid in kept_list {
+        let _ = kept_set.insert(sid.to_key())
+    }
+    let lost: Vec<str> = []
+    std.sync.Shared.with_mutex(s) { mut st =>
+        for sid in held {
+            let skey = sid.to_key()
+            if st.acquired_shards.contains(skey) && !kept_set.contains(skey) {
+                let _ = st.acquired_shards.remove(skey)
+                let _ = st.releasing_shards.insert(skey.clone())
+                lost.push(skey)
+            }
+        }
+    }
+    for skey in lost {
+        sharding_interrupt_shard_entities(s, skey)
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let _ = st.releasing_shards.remove(skey)
+        }
+    }
+}
+
+/// Interrupts and awaits ONLY resident entities belonging to `shard_key` (O(entities_in_shard), #12488)
+/// and closes any non-blocking reactor pub/sub subscribers on that shard.
+pub fn sharding_interrupt_shard_entities(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    shard_key: str,
+) needs { EntityDispatch, std.sys.Clock } {
+    let hub = sharding_pubsub_hub(s)
+    let _ = pubsub_close_shard(hub, shard_key.clone())
+    pubsub_hub_release(move hub)
+
+    let (wait_channels, shut_addrs) = std.sync.Shared.with_mutex(s) { mut st =>
+        let chans = Vec.new_linear<std.sync.Channel<()>>()
+        let addrs: Vec<EntityAddress> = []
+        if st.entities_by_shard.remove(shard_key) is .Some(ekeys) {
+            for ek in ekeys {
+                if st.entities.remove(ek) is .Some(entry) {
+                    for cid in entry.req_cancel_ids {
+                        st.cancels.cancel_and_remove(cid)
+                    }
+                    for aid in entry.ack_sink_ids {
+                        st.sinks.close_and_remove(aid)
+                    }
+                    if entry.in_flight == 0u64 {
+                        addrs.push(entry.address)
+                        for wid in entry.close_waiter_ids {
+                            st.sinks.close_and_remove(wid)
+                        }
+                    } else {
+                        let ch = std.sync.Channel.new<()>(1u64)
+                        let sink = ch.sink()
+                        let wid = st.sinks.insert(move sink)
+                        let next_wids = entry.close_waiter_ids
+                        next_wids.push(wid)
+                        chans.push_linear(move ch)
+                        st.entities.insert(ek.clone(), EntityEntry {
+                            address: entry.address,
+                            shard_key: entry.shard_key,
+                            in_flight: entry.in_flight,
+                            closing: true,
+                            req_cancel_ids: [],
+                            ack_sink_ids: [],
+                            close_waiter_ids: next_wids,
+                        })
+                    }
+                }
+            }
+        }
+        (move chans, addrs)
+    }
+    let wcs = move wait_channels
+    Vec.drain_with(move wcs) { move ch =>
+        let _ = ch.recv_timeout(5_000_000_000u64)
+        std.sync.Channel.release(move ch)
+    }
+    for addr in shut_addrs {
+        EntityDispatch.on_entity_shutdown(addr)
+    }
+}
+
+/// Gracefully shuts down this runner: marks shutdown, interrupts all shards,
+/// resets unfinished persisted rows in `MessageStorage`, flushes pending OTel spans,
+/// releases all locks in storage, and unregisters so peers take over immediately.
+pub fn sharding_shutdown(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+) needs { RunnerStorage, MessageStorage, ClusterTracer, EntityDispatch, std.sys.Clock } {
+    let (self_addr, active_shards) = std.sync.Shared.with_mutex(s) { mut st =>
+        st.is_shutdown = true
+        wake_all_shard_waiters_locked(mut st)
+        let _ = st.wakeup.try_send(())
+        let list: Vec<str> = []
+        for skey in st.acquired_shards.items_view() {
+            list.push(skey.clone())
+        }
+        st.acquired_shards = Set.new()
+        (st.config.address.clone(), list)
+    }
+    let shard_ids: Vec<ShardId> = []
+    for skey in active_shards {
+        sharding_interrupt_shard_entities(s, skey.clone())
+        let parsed: Option<ShardId> = try { .Some(ShardId.from_key(skey)?) } catch { _ => .None }
+        if parsed is .Some(sid) {
+            shard_ids.push(sid)
+        }
+    }
+    let hub = sharding_pubsub_hub(s)
+    pubsub_close_all(hub)
+    pubsub_hub_release(move hub)
+    if MessageStorage.is_enabled() && shard_ids.len() > 0u64 {
+        let _ = try { MessageStorage.reset_shards(shard_ids)? } catch { _ => () }
+    }
+    ClusterTracer.flush_spans()
+    let _ = try { RunnerStorage.release_all(self_addr.clone())? } catch { _ => () }
+    let _ = try { RunnerStorage.unregister(self_addr)? } catch { _ => () }
+}
+
+/// Processes a single claimed persisted message, saves its JSON `WithExit` reply to `MessageStorage`,
+/// and returns the encoded SchemaBinary `Reply.WithExit` frame for live TCP callers.
+pub fn sharding_process_persisted_message(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    msg: PersistedMessage,
+) -> Option<Vec<u8>> needs { MessageStorage, ClusterTracer, EntityDispatch, std.sys.Clock } {
+    if msg.kind != MSG_KIND_REQUEST {
+        return .None
+    }
+    let skey = msg.shard_id.to_key()
+    let span = ClusterTracer.start_rpc_span(
+        "${msg.entity_type}.${msg.tag}",
+        msg.entity_type.clone(),
+        msg.entity_id.clone(),
+        skey,
+        msg.tag.clone(),
+        msg.trace_id.clone(),
+        msg.span_id.clone(),
+        msg.sampled,
+    )
+    let req_id = msg.request_id
+    let outcome = EntityDispatch.handle_persisted(msg)
+    let reply_id = sharding_next_snowflake(s)
+    let ok = outcome.exit_json.starts_with("{\"_tag\":\"Success\"")
+    let save_res: Result<(), StorageError> = try {
+        MessageStorage.save_reply(.WithExit {
+            id: reply_id,
+            request_id: req_id,
+            exit_json: outcome.exit_json.clone(),
+        })?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match save_res {
+        .Ok(()) => ClusterTracer.finish_rpc_span(move span, ok, if ok { .None } else { .Some(outcome.exit_json) })
+        .Err(e) => ClusterTracer.finish_rpc_span(move span, false, .Some("save_reply failed: $e"))
+    }
+    let bin_frame = match outcome.binary {
+        .Success { body } => encode_reply_with_exit_success(req_id, reply_id, body)
+        .Fail { error_body } => encode_reply_with_exit_fail(req_id, reply_id, error_body)
+        .Die { message } => encode_reply_with_exit_die(req_id, reply_id, message)
+        .Interrupt => encode_reply_with_exit_interrupt(req_id, reply_id)
+    }
+    .Some(bin_frame)
+}
+
+/// Executes a live `Runners.Rpcs.Effect(request, persisted: true)` request:
+/// claims the row from `MessageStorage`, runs `handle_persisted`, commits JSON reply to
+/// `cluster_replies`, AND returns the SchemaBinary `Reply.WithExit` immediately over TCP.
+/// If another poll already claimed the row, fails `AlreadyProcessingMessage` so the client reads `cluster_replies`.
+pub fn sharding_dispatch_persisted_effect(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    req: PartialRequest,
+    move req_cancel: std.tasks.CancelSource,
+) -> Vec<u8> needs { MessageStorage, ClusterTracer, EntityDispatch, std.sys.Clock } fails { ClusterError } {
+    defer std.tasks.CancelSource.close(move req_cancel)
+    sharding_ensure_local_shard(s, req.address.clone())?
+    if !MessageStorage.is_enabled() {
+        fail .AlreadyProcessingMessage {
+            envelope_id: "${req.request_id}",
+            address: req.address.clone(),
+        }
+    }
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let msg_opt: Option<PersistedMessage> = try {
+        MessageStorage.unprocessed_message_by_id(req.request_id, now_ms)?
+    } catch {
+        _ => .None
+    }
+    let .Some(msg) = msg_opt else {
+        fail .AlreadyProcessingMessage {
+            envelope_id: "${req.request_id}",
+            address: req.address.clone(),
+        }
+    }
+    let .Some(frame) = sharding_process_persisted_message(s, msg) else {
+        fail .AlreadyProcessingMessage {
+            envelope_id: "${req.request_id}",
+            address: req.address.clone(),
+        }
+    }
+    frame
+}
+
+/// Claims and executes a single persisted request immediately when woken by `Runners.Rpcs.Notify`.
+pub fn sharding_process_persisted_by_id(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    request_id: i64,
+) needs { MessageStorage, ClusterTracer, EntityDispatch, std.sys.Clock } {
+    if !MessageStorage.is_enabled() {
+        return
+    }
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let msg_opt: Option<PersistedMessage> = try {
+        MessageStorage.unprocessed_message_by_id(request_id, now_ms)?
+    } catch {
+        _ => .None
+    }
+    if msg_opt is .Some(msg) {
+        let _ = sharding_process_persisted_message(s, msg)
+    }
+}
+
+/// Polls `MessageStorage` for any unprocessed persisted messages belonging to acquired shards
+/// (handles crash recovery and delayed-delivery messages).
+pub fn sharding_poll_persisted(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+) needs { MessageStorage, ClusterTracer, EntityDispatch, std.sys.Clock } {
+    if !MessageStorage.is_enabled() {
+        return
+    }
+    let shards: Vec<ShardId> = std.sync.Shared.with_mutex(s) { st =>
+        let list: Vec<ShardId> = []
+        if st.is_shutdown {
+            return list
+        }
+        for skey in st.acquired_shards.items_view() {
+            let parsed: Option<ShardId> = try { .Some(ShardId.from_key(skey)?) } catch { _ => .None }
+            if parsed is .Some(sid) {
+                list.push(sid)
+            }
+        }
+        list
+    }
+    if shards.len() == 0u64 {
+        return
+    }
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let batch: Vec<PersistedMessage> = try {
+        MessageStorage.unprocessed_messages(shards, now_ms, 64i32)?
+    } catch {
+        _ => []
+    }
+    for msg in batch {
+        let _ = sharding_process_persisted_message(s, msg.clone())
+    }
+}
+
+/// Background maintenance loop (run in a forked task).
+pub fn sharding_run_maintenance(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    move wake_rx: std.sync.Channel<()>,
+) needs { RunnerStorage, MessageStorage, ClusterTracer, EntityDispatch, std.sys.Clock } {
+    defer std.sync.Channel.release(move wake_rx)
+    let (assign_ns, lease_ns, pickup_ns) = std.sync.Shared.with_mutex(s) { st =>
+        (
+            st.config.refresh_assignments_ms.to_u64() * 1_000_000u64,
+            st.config.shard_lock_refresh_ms.to_u64() * 1_000_000u64,
+            st.config.demand_pickup_interval_ms.to_u64() * 1_000_000u64,
+        )
+    }
+    let last_assign = std.sys.Clock.now()
+    let last_lease = std.sys.Clock.now()
+    let last_persisted = 0u64
+    let last_trace_flush = std.sys.Clock.now()
+    let persisted_ns = 100_000_000u64
+    let trace_flush_ns = 250_000_000u64
+    loop () {
+        let (is_down, want_refresh, want_pickup, has_unacquired) = std.sync.Shared.with_mutex(s) { st =>
+            let missing = false
+            for skey in st.self_shards.items_view() {
+                if !st.acquired_shards.contains(skey) && !st.releasing_shards.contains(skey) {
+                    missing = true
+                    break
+                }
+            }
+            (st.is_shutdown, st.refresh_requested, st.pickup_requested, missing)
+        }
+        if is_down {
+            return
+        }
+        let now = std.sys.Clock.now()
+        if want_refresh || (now - last_assign) >= assign_ns {
+            let _ = try { sharding_refresh_assignments(s)? } catch { _ => false }
+            let _ = try { sharding_sync_locks(s)? } catch { _ => () }
+            last_assign = std.sys.Clock.now()
+        } else if want_pickup || has_unacquired {
+            let _ = try { sharding_sync_locks(s)? } catch { _ => () }
+        }
+        let now2 = std.sys.Clock.now()
+        if (now2 - last_lease) >= lease_ns {
+            let _ = try { sharding_refresh_leases(s)? } catch { _ => () }
+            last_lease = std.sys.Clock.now()
+        }
+        if MessageStorage.is_enabled() && (last_persisted == 0u64 || (now2 - last_persisted) >= persisted_ns) {
+            sharding_poll_persisted(s)
+            last_persisted = std.sys.Clock.now()
+        }
+        if (now2 - last_trace_flush) >= trace_flush_ns {
+            ClusterTracer.flush_spans()
+            last_trace_flush = std.sys.Clock.now()
+        }
+        let wait_ns = if has_unacquired { pickup_ns } else { 50_000_000u64 }
+        match wake_rx.recv_timeout(wait_ns) {
+            .Ok(()) => continue()
+            .Err(.Timeout) => continue()
+            .Err(.Closed) => return
+        }
+    }
+}
+
+/// Takes ownership of the maintenance wakeup receiver (call once when spawning `sharding_run_maintenance`).
+pub fn sharding_take_wakeup_rx(s: std.sync.Shared<std.sync.Mutex<ShardingInner>>) -> Option<std.sync.Channel<()>> {
+    std.sync.Shared.with_mutex(s) { mut st =>
+        std.mem.take(mut st.wakeup_rx)
+    }
+}
+
+/// Ensures `address.shard_id` is acquired locally.
+pub fn sharding_ensure_local_shard(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    address: EntityAddress,
+) needs { std.sys.Clock } fails { ClusterError } {
+    let skey = address.shard_id.to_key()
+    let exp_ns: u64 = std.sync.Shared.with_mutex(s) { st =>
+        st.config.shard_lock_expiration_ms.to_u64() * 1_000_000u64
+    }
+    let deadline = std.sys.Clock.now() + exp_ns
+    loop () {
+        let now = std.sys.Clock.now()
+        let action: Option<std.sync.Channel<()>> = std.sync.Shared.with_mutex(s) { mut st =>
+            if st.is_shutdown || st.acquired_shards.contains(skey) {
+                return .None
+            }
+            if st.self_shards.contains(skey) && now < deadline {
+                let ch = std.sync.Channel.new<()>(1u64)
+                let sink = ch.sink()
+                let wid = st.sinks.insert(move sink)
+                let list = match st.shard_waiters.remove(skey) {
+                    .Some(existing) => existing
+                    .None => []
+                }
+                list.push(wid)
+                st.shard_waiters.insert(skey.clone(), list)
+                st.pickup_requested = true
+                let _ = st.wakeup.try_send(())
+                return .Some(move ch)
+            }
+            let cooldown_ns = st.config.assignment_refresh_cooldown_ms.to_u64() * 1_000_000u64
+            if now >= st.last_refresh_ns && (now - st.last_refresh_ns) >= cooldown_ns {
+                st.refresh_requested = true
+                let _ = st.wakeup.try_send(())
+            }
+            .None
+        }
+        match move action {
+            .Some(ch) => {
+                let rem = if deadline > now { deadline - now } else { 1_000_000u64 }
+                let _ = ch.recv_timeout(rem)
+                std.sync.Channel.release(move ch)
+                continue()
+            }
+            .None => {
+                let ok = std.sync.Shared.with_mutex(s) { st =>
+                    !st.is_shutdown && st.acquired_shards.contains(skey)
+                }
+                if ok {
+                    return
+                }
+                fail .EntityNotAssignedToRunner { address: address.clone() }
+            }
+        }
+    }
+}
+
+priv fn begin_entity_request(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    address: EntityAddress,
+    request_id: i64,
+    move req_cancel: std.tasks.CancelSource,
+    move ack_sink_opt: Option<std.sync.Sink<()>>,
+) -> (std.tasks.CancelSource, u64, Option<u64>) fails { ClusterError } {
+    let ekey = entity_key(address)
+    let skey = address.shard_id.to_key()
+    std.sync.Shared.with_mutex(s) { mut st =>
+        if st.is_shutdown || !st.acquired_shards.contains(skey) {
+            std.tasks.CancelSource.close(move req_cancel)
+            match move ack_sink_opt {
+                .Some(ak) => std.sync.Sink.release(move ak)
+                .None => ()
+            }
+            fail .EntityNotAssignedToRunner { address: address.clone() }
+        }
+        if st.entities.remove(ekey) is .Some(entry) {
+            if entry.closing {
+                st.entities.insert(ekey, entry)
+                std.tasks.CancelSource.close(move req_cancel)
+                match move ack_sink_opt {
+                    .Some(ak) => std.sync.Sink.release(move ak)
+                    .None => ()
+                }
+                fail .EntityNotAssignedToRunner { address: address.clone() }
+            }
+            if entry.in_flight >= st.config.entity_mailbox_capacity {
+                st.entities.insert(ekey, entry)
+                std.tasks.CancelSource.close(move req_cancel)
+                match move ack_sink_opt {
+                    .Some(ak) => std.sync.Sink.release(move ak)
+                    .None => ()
+                }
+                fail .MailboxFull { address: address.clone() }
+            }
+            let cid = st.cancels.insert(req_cancel.share())
+            let aid_opt: Option<u64> = match move ack_sink_opt {
+                .Some(ak) => .Some(st.sinks.insert(move ak))
+                .None => .None
+            }
+            let rcs = entry.req_cancel_ids
+            rcs.push(cid)
+            let aks = entry.ack_sink_ids
+            if aid_opt is .Some(aid) {
+                aks.push(aid)
+            }
+            st.entities.insert(ekey, EntityEntry {
+                address: entry.address,
+                shard_key: entry.shard_key,
+                in_flight: entry.in_flight + 1u64,
+                closing: false,
+                req_cancel_ids: rcs,
+                ack_sink_ids: aks,
+                close_waiter_ids: entry.close_waiter_ids,
+            })
+            let _ = st.active_requests.insert(request_id, cid)
+            return (move req_cancel, cid, aid_opt)
+        }
+        if st.entities.len() >= st.config.max_resident_entities {
+            std.tasks.CancelSource.close(move req_cancel)
+            match move ack_sink_opt {
+                .Some(ak) => std.sync.Sink.release(move ak)
+                .None => ()
+            }
+            fail .MailboxFull { address: address.clone() }
+        }
+        let cid = st.cancels.insert(req_cancel.share())
+        let aid_opt: Option<u64> = match move ack_sink_opt {
+            .Some(ak) => .Some(st.sinks.insert(move ak))
+            .None => .None
+        }
+        let aks: Vec<u64> = []
+        if aid_opt is .Some(aid) {
+            aks.push(aid)
+        }
+        st.entities.insert(ekey.clone(), EntityEntry {
+            address: address.clone(),
+            shard_key: skey.clone(),
+            in_flight: 1u64,
+            closing: false,
+            req_cancel_ids: [cid],
+            ack_sink_ids: aks,
+            close_waiter_ids: [],
+        })
+        let shard_list = match st.entities_by_shard.remove(skey) {
+            .Some(existing) => existing
+            .None => []
+        }
+        shard_list.push(ekey)
+        st.entities_by_shard.insert(skey, shard_list)
+        let _ = st.active_requests.insert(request_id, cid)
+        (move req_cancel, cid, aid_opt)
+    }
+}
+
+priv fn end_entity_request(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    address: EntityAddress,
+    request_id: i64,
+    cid: u64,
+    aid_opt: Option<u64>,
+) needs { EntityDispatch } {
+    let ekey = entity_key(address)
+    let notify_shutdown: Option<EntityAddress> = std.sync.Shared.with_mutex(s) { mut st =>
+        let _ = st.active_requests.remove(request_id)
+        st.cancels.remove(cid)
+        if aid_opt is .Some(aid) {
+            st.sinks.release_slot(aid)
+        }
+        if st.entities.remove(ekey) is .Some(entry) {
+            let next_in_flight = if entry.in_flight > 0u64 { entry.in_flight - 1u64 } else { 0u64 }
+            if entry.closing && next_in_flight == 0u64 {
+                for wid in entry.close_waiter_ids {
+                    st.sinks.close_and_remove(wid)
+                }
+                return .Some(entry.address)
+            }
+            let next_rcs = if next_in_flight == 0u64 { [] } else { entry.req_cancel_ids }
+            let next_aks = if next_in_flight == 0u64 { [] } else { entry.ack_sink_ids }
+            st.entities.insert(ekey, EntityEntry {
+                address: entry.address,
+                shard_key: entry.shard_key,
+                in_flight: next_in_flight,
+                closing: entry.closing,
+                req_cancel_ids: next_rcs,
+                ack_sink_ids: next_aks,
+                close_waiter_ids: entry.close_waiter_ids,
+            })
+        }
+        .None
+    }
+    if notify_shutdown is .Some(addr) {
+        EntityDispatch.on_entity_shutdown(addr)
+    }
+}
+
+/// Executes a unary `Runners.Rpcs.Effect` request through shard routing + `EntityDispatch` + `ClusterTracer`.
+pub fn sharding_dispatch_effect(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    req: PartialRequest,
+    move req_cancel: std.tasks.CancelSource,
+) -> Vec<u8> needs { EntityDispatch, ClusterTracer, std.sys.Clock } fails { ClusterError } {
+    let check_res: Result<(), ClusterError> = try {
+        sharding_ensure_local_shard(s, req.address.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match check_res {
+        .Ok(()) => ()
+        .Err(err) => {
+            std.tasks.CancelSource.close(move req_cancel)
+            fail err
+        }
+    }
+    let span = ClusterTracer.start_rpc_span(
+        "${req.address.entity_type}.${req.tag}",
+        req.address.entity_type.clone(),
+        req.address.entity_id.clone(),
+        req.address.shard_id.to_key(),
+        req.tag.clone(),
+        req.trace_id.clone(),
+        req.span_id.clone(),
+        req.sampled,
+    )
+    let (cancel, cid, aid_opt) = try {
+        begin_entity_request(s, req.address.clone(), req.request_id, move req_cancel, .None)?
+    } catch {
+        err => {
+            ClusterTracer.finish_rpc_span(move span, false, .Some("$err"))
+            fail err
+        }
+    }
+    let addr = req.address.clone()
+    let rid = req.request_id
+    let outcome = EntityDispatch.handle_effect(req, cancel.token())
+    std.tasks.CancelSource.close(move cancel)
+    end_entity_request(s, addr, rid, cid, aid_opt)
+    let reply_id = sharding_next_snowflake(s)
+    match outcome {
+        .Success { body } => {
+            ClusterTracer.finish_rpc_span(move span, true, .None)
+            encode_reply_with_exit_success(rid, reply_id, body)
+        }
+        .Fail { error_body } => {
+            ClusterTracer.finish_rpc_span(move span, false, .Some("typed error"))
+            encode_reply_with_exit_fail(rid, reply_id, error_body)
+        }
+        .Die { message } => {
+            ClusterTracer.finish_rpc_span(move span, false, .Some(message.clone()))
+            encode_reply_with_exit_die(rid, reply_id, message)
+        }
+        .Interrupt => {
+            ClusterTracer.finish_rpc_span(move span, false, .Some("interrupted"))
+            encode_reply_with_exit_interrupt(rid, reply_id)
+        }
+    }
+}
+
+/// Decides whether an incoming `Runners.Rpcs.Stream` opens a zero-thread reactor pub/sub
+/// subscription (`StreamMode.Subscribe`) or needs a pull worker (`StreamMode.Pull`).
+pub fn sharding_try_open_pubsub(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    req: PartialRequest,
+    conn_id: u64,
+    rpc_id: RpcId,
+) -> Option<StreamMode> needs { EntityDispatch, ClusterTracer, std.sys.Clock } fails { ClusterError } {
+    sharding_ensure_local_shard(s, req.address.clone())?
+    let mode = EntityDispatch.open_stream(req.clone())
+    match mode {
+        .Pull => .Some(.Pull)
+        .Subscribe { topic, initial_elements, inline_elements, latest_only } => {
+            let skey = req.address.shard_id.to_key()
+            let span = ClusterTracer.start_rpc_span(
+                "${req.address.entity_type}.${req.tag}",
+                req.address.entity_type.clone(),
+                req.address.entity_id.clone(),
+                skey.clone(),
+                req.tag.clone(),
+                req.trace_id.clone(),
+                req.span_id.clone(),
+                req.sampled,
+            )
+            let hub = sharding_pubsub_hub(s)
+            let _ = pubsub_subscribe(
+                hub,
+                conn_id,
+                rpc_id,
+                req.request_id,
+                skey,
+                topic,
+                initial_elements,
+                inline_elements,
+                latest_only,
+            )
+            pubsub_hub_release(move hub)
+            ClusterTracer.finish_rpc_span(move span, true, .None)
+            .None
+        }
+        .Fail { error_body } => .Some(.Fail { error_body })
+        .Die { message } => .Some(.Die { message })
+    }
+}
+
+/// Executes a pull-based streaming `Runners.Rpcs.Stream` request through shard routing + `EntityDispatch`.
+pub fn sharding_dispatch_stream(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    req: PartialRequest,
+    conn_id: u64,
+    move out: std.sync.Sink<OutboundFrame>,
+    move waker: std.sys.Waker,
+    move ack_rx: std.sync.Channel<()>,
+    move ack_sink_for_shard: std.sync.Sink<()>,
+    move req_cancel: std.tasks.CancelSource,
+    move rpc_id: RpcId,
+) needs { EntityDispatch, ClusterTracer, std.sys.Clock } fails { ClusterError } {
+    let check_res: Result<(), ClusterError> = try {
+        sharding_ensure_local_shard(s, req.address.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match check_res {
+        .Ok(()) => ()
+        .Err(err) => {
+            std.sync.Sink.release(move out)
+            std.sys.Waker.release(move waker)
+            std.sync.Channel.release(move ack_rx)
+            std.sync.Sink.release(move ack_sink_for_shard)
+            std.tasks.CancelSource.close(move req_cancel)
+            fail err
+        }
+    }
+    let span = ClusterTracer.start_rpc_span(
+        "${req.address.entity_type}.${req.tag}",
+        req.address.entity_type.clone(),
+        req.address.entity_id.clone(),
+        req.address.shard_id.to_key(),
+        req.tag.clone(),
+        req.trace_id.clone(),
+        req.span_id.clone(),
+        req.sampled,
+    )
+    let (cancel, cid, aid_opt) = try {
+        begin_entity_request(s, req.address.clone(), req.request_id, move req_cancel, .Some(move ack_sink_for_shard))?
+    } catch {
+        err => {
+            ClusterTracer.finish_rpc_span(move span, false, .Some("$err"))
+            std.sync.Sink.release(move out)
+            std.sys.Waker.release(move waker)
+            std.sync.Channel.release(move ack_rx)
+            fail err
+        }
+    }
+    let addr = req.address.clone()
+    let rid = req.request_id
+    let sink_cancel = cancel.share()
+    let sink = StreamReplySink.new(
+        conn_id,
+        move out,
+        move waker,
+        move ack_rx,
+        move sink_cancel,
+        s.share(),
+        move rpc_id,
+        rid,
+    )
+    let outcome = EntityDispatch.handle_stream(req, mut sink, cancel.token())
+    let ok = match outcome {
+        .Done => true
+        _ => false
+    }
+    ClusterTracer.finish_rpc_span(move span, ok, if ok { .None } else { .Some("stream failed or interrupted") })
+    StreamReplySink.finish(move sink, outcome)
+    std.tasks.CancelSource.close(move cancel)
+    end_entity_request(s, addr, rid, cid, aid_opt)
+}
+
+/// Routes a `Notify` or `Envelope` (`AckChunk` / `Interrupt`) message.
+pub fn sharding_dispatch_envelope(
+    s: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    env: Envelope,
+) needs { EntityDispatch, std.sys.Clock } fails { ClusterError } {
+    match env {
+        .Interrupt { address, request_id, .. } => {
+            sharding_ensure_local_shard(s, address)?
+            std.sync.Shared.with_mutex(s) { st =>
+                if st.active_requests.get_view(request_id) is .Some(cid) {
+                    st.cancels.cancel_slot(cid)
+                }
+            }
+        }
+        .AckChunk { address, .. } => {
+            sharding_ensure_local_shard(s, address.clone())?
+            EntityDispatch.handle_notify(env)
+        }
+        .Request(req) => {
+            sharding_ensure_local_shard(s, req.address.clone())?
+            EntityDispatch.handle_notify(env)
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests: Shard-Indexed Shutdown (#12488) & Multi-Runner Handoff (#12489)
+// ============================================================================
+
+priv layer EchoTestEntities: EntityDispatch {
+    fn handle_effect(req: PartialRequest, _cancel: std.tasks.CancelToken) -> EntityEffectOutcome {
+        .Success { body: req.payload.clone() }
+    }
+    fn open_stream(_req: PartialRequest) -> StreamMode { .Pull }
+    fn handle_stream(_req: PartialRequest, mut _sink: StreamReplySink, _cancel: std.tasks.CancelToken) -> EntityStreamOutcome {
+        .Done
+    }
+    fn handle_persisted(_msg: PersistedMessage) -> PersistedOutcome {
+        PersistedOutcome { exit_json: json_exit_void(), binary: .Success { body: [] } }
+    }
+    fn handle_notify(_env: Envelope) {}
+    fn on_entity_shutdown(_addr: EntityAddress) {}
+}
+
+test "Sharding dispatches owned shards, rejects unowned, and hands off across runners" {
+    let mem = MemoryStorage.new(35i64)
+    let mem_inner = mem.share_inner()
+    defer MemoryStorage.release(move mem)
+    provide {
+        std.sys.Clock.Fixed,
+        MemoryRunnerStorage(move mem_inner),
+        MessageStorage.Null,
+        ClusterTracer.Null,
+        EchoTestEntities,
+    } {
+        let cfg1 = ShardingConfig {
+            address: RunnerAddress { host: "127.0.0.1", port: 35001i32 },
+            groups: ["blood"],
+            shards_per_group: 8i32,
+        }
+        let r1 = sharding_new(move cfg1)
+        defer sharding_release(move r1)
+        sharding_start(r1)?
+        assert sharding_acquired_shard_count(r1) == 8u64
+
+        let a1 = EntityAddress {
+            shard_id: ShardId { group: "blood", id: 1i32 },
+            entity_type: "Echo",
+            entity_id: "e1",
+        }
+        let a2 = EntityAddress {
+            shard_id: ShardId { group: "blood", id: 2i32 },
+            entity_type: "Echo",
+            entity_id: "e2",
+        }
+        let req1 = PartialRequest {
+            request_id: 101i64,
+            address: a1.clone(),
+            tag: "Ping",
+            payload: [0x42u8],
+            headers: [],
+            trace_id: .None,
+            span_id: .None,
+            sampled: .None,
+        }
+        let req2 = PartialRequest {
+            request_id: 102i64,
+            address: a2.clone(),
+            tag: "Ping",
+            payload: [0x43u8],
+            headers: [],
+            trace_id: .None,
+            span_id: .None,
+            sampled: .None,
+        }
+        let rep1 = sharding_dispatch_effect(r1, req1, std.tasks.CancelSource.new())?
+        let rep2 = sharding_dispatch_effect(r1, req2, std.tasks.CancelSource.new())?
+        assert rep1.len() > 0u64
+        assert rep2.len() > 0u64
+        assert sharding_resident_entity_count(r1) == 2u64
+
+        // Shard-indexed shutdown (#12488): shutting down blood:1 leaves blood:2 resident!
+        sharding_interrupt_shard_entities(r1, "blood:1")
+        assert sharding_resident_entity_count(r1) == 1u64
+
+        // Runner 2 joins the same cluster and takes half the shards after Runner 1 rebalances.
+        let cfg2 = ShardingConfig {
+            address: RunnerAddress { host: "127.0.0.1", port: 35002i32 },
+            groups: ["blood"],
+            shards_per_group: 8i32,
+        }
+        let r2 = sharding_new(move cfg2)
+        defer sharding_release(move r2)
+        sharding_start(r2)?
+        let changed = sharding_refresh_assignments(r1)?
+        assert changed
+        sharding_sync_locks(r1)?
+        sharding_sync_locks(r2)?
+        assert sharding_acquired_shard_count(r1) == 4u64
+        assert sharding_acquired_shard_count(r2) == 4u64
+
+        // Runner 1 shuts down cleanly -> Runner 2 takes all 8 shards!
+        sharding_shutdown(r1)
+        let _ = sharding_refresh_assignments(r2)?
+        sharding_sync_locks(r2)?
+        assert sharding_acquired_shard_count(r2) == 8u64
+    }
+}

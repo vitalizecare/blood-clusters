@@ -1,0 +1,114 @@
+namespace blood_cluster
+
+/// Effect Cluster Snowflake epoch: `2025-01-01T00:00:00.000Z` in Unix milliseconds.
+pub const SNOWFLAKE_EPOCH_MS: i64 = 1_735_689_600_000i64
+
+/// Decoded parts of an Effect Cluster Snowflake ID.
+@derive(Copy, Eq, Show)
+pub struct SnowflakeParts {
+    pub timestamp_ms: i64,
+    pub machine_id: i32,
+    pub sequence: i32,
+}
+
+/// Packs timestamp (Unix ms), machine_id (0..1023), and sequence (0..4095) into an Effect Snowflake.
+@overflow(wrap)
+pub fn make_snowflake(timestamp_ms: i64, machine_id: i32, sequence: i32) -> i64 {
+    let ts_part = (timestamp_ms - SNOWFLAKE_EPOCH_MS) << 22i64
+    let mid_part = (machine_id.to_i64() & 0x3ffi64) << 12i64
+    let seq_part = sequence.to_i64() & 0xfffi64
+    ts_part | mid_part | seq_part
+}
+
+/// Unpacks an Effect Snowflake into its timestamp (Unix ms), machine_id, and sequence.
+pub fn snowflake_parts(id: i64) -> SnowflakeParts {
+    let ts_ms = (id >> 22i64) + SNOWFLAKE_EPOCH_MS
+    let mid = ((id >> 12i64) & 0x3ffi64).to_i32()
+    let seq = (id & 0xfffi64).to_i32()
+    SnowflakeParts {
+        timestamp_ms: ts_ms,
+        machine_id: mid,
+        sequence: seq,
+    }
+}
+
+priv struct SnowflakeState {
+    machine_id: i32,
+    last_ts_ms: i64,
+    sequence: i32,
+}
+
+/// Thread-safe monotonic Snowflake generator compatible with `effect/cluster/Snowflake`.
+pub linear struct SnowflakeGenerator {
+    inner: std.sync.Shared<std.sync.Mutex<SnowflakeState>>,
+}
+
+pub fn SnowflakeGenerator.new(machine_id: i32) -> SnowflakeGenerator {
+    SnowflakeGenerator {
+        inner: std.sync.Shared.new_mutex(SnowflakeState {
+            machine_id: machine_id & 0x3ffi32,
+            last_ts_ms: SNOWFLAKE_EPOCH_MS,
+            sequence: 0i32,
+        }),
+    }
+}
+
+pub fn SnowflakeGenerator.share(g: SnowflakeGenerator) -> SnowflakeGenerator {
+    SnowflakeGenerator { inner: g.inner.share() }
+}
+
+pub fn SnowflakeGenerator.release(move g: SnowflakeGenerator) {
+    let SnowflakeGenerator { inner } = move g
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn SnowflakeGenerator.set_machine_id(g: SnowflakeGenerator, machine_id: i32) {
+    let mid = machine_id & 0x3ffi32
+    std.sync.Shared.with_mutex(g.inner) { mut s =>
+        s.machine_id = mid
+    }
+}
+
+/// Generates the next strictly monotonic Snowflake ID using wall-clock milliseconds.
+pub fn SnowflakeGenerator.next(g: SnowflakeGenerator) -> i64 needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    std.sync.Shared.with_mutex(g.inner) { mut s =>
+        let ts = if now_ms > s.last_ts_ms { now_ms } else { s.last_ts_ms }
+        if ts == s.last_ts_ms {
+            s.sequence = s.sequence + 1i32
+            if s.sequence >= 4096i32 {
+                s.sequence = 0i32
+                ts = ts + 1i64
+            }
+        } else {
+            s.sequence = 0i32
+        }
+        s.last_ts_ms = ts
+        make_snowflake(ts, s.machine_id, s.sequence)
+    }
+}
+
+test "snowflake pack and unpack match Effect epoch and bit layout" {
+    let ts = SNOWFLAKE_EPOCH_MS + 12_345i64
+    let id = make_snowflake(ts, 42i32, 7i32)
+    let p = snowflake_parts(id)
+    assert p.timestamp_ms == ts
+    assert p.machine_id == 42i32
+    assert p.sequence == 7i32
+}
+
+test "SnowflakeGenerator is strictly monotonic under Fixed clock" {
+    provide { std.sys.Clock.Fixed } {
+        let gen = SnowflakeGenerator.new(9i32)
+        defer SnowflakeGenerator.release(move gen)
+        let a = gen.next()
+        let b = gen.next()
+        let c = gen.next()
+        assert a < b
+        assert b < c
+        assert snowflake_parts(a).machine_id == 9i32
+        gen.set_machine_id(77i32)
+        let d = gen.next()
+        assert snowflake_parts(d).machine_id == 77i32
+    }
+}

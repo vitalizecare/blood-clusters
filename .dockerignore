@@ -1,0 +1,6 @@
+.git
+.blood
+target
+interop/node_modules
+docs
+*.md

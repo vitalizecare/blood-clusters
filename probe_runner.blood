@@ -1,0 +1,961 @@
+namespace blood_cluster.probe
+
+// Native Blood Effect Cluster runner hosting the polyglot `BloodProbe` entity.
+// Supports:
+//  - Volatile unary RPCs (`Echo`, `Fail`, `VoidOp`, `ComputeHash`, `PublishProjection`)
+//  - Pull streaming RPC with Ack backpressure & Interrupt (`CountStream`)
+//  - Non-blocking reactor Pub/Sub streaming RPC (`SubscribeProjection` — 0 threads/viewer!)
+//  - `@ClusterSchema.Persisted` durable RPC (`PersistedEcho` via `cluster_messages`/`cluster_replies`)
+//  - OpenTelemetry OTLP trace propagation (`--otel-endpoint`)
+
+// Exact fnv32 field IDs for `BloodProbe` RPCs (verified against Effect 4.2.1 `SchemaBinary`).
+priv const FID_PAYLOAD: u32    = 0x330f_77a5u32
+priv const FID_COUNT: u32      = 0x39b1_ddf4u32
+priv const FID_ITEMS: u32      = 0x3a79_338fu32
+priv const FID_SEED: u32       = 0x5045_bcacu32
+priv const FID_CHECKSUM: u32   = 0x6015_cb92u32
+priv const FID_DELIVERED: u32  = 0x625c_860fu32
+priv const FID_KEY: u32        = 0x6815_c86cu32
+priv const FID_DELTA: u32      = 0x6b01_7c21u32
+priv const FID_RUNNER: u32     = 0x73c2_12dbu32
+priv const FID_ECHOED: u32     = 0x9ff1_c2f5u32
+priv const FID_EXECUTIONS: u32 = 0xa6c2_48d2u32
+priv const FID_TEXT: u32       = 0xbde6_4e3eu32
+priv const FID_DOUBLED: u32    = 0xbe09_4704u32
+priv const FID_TOPIC: u32      = 0xc294_a9c4u32
+priv const FID_DELAY_MS: u32   = 0xcf67_c3b4u32
+priv const FID_CELLS: u32      = 0xd94a_cbb2u32
+priv const FID_N: u32          = 0xeb0c_3431u32
+priv const FID_REASON: u32     = 0xf8a3_5e19u32
+
+// Sentinel tag for `ProbeError` inside `Reply.WithExit`'s error union:
+// sentinel_tag("_tag", "ProbeError") = 0x9ef227d8 (LE bytes: d8 27 f2 9e).
+priv const TAG_PROBE_ERROR: u32 = 0x9ef2_27d8u32
+
+priv fn encode_probe_error(reason: str) -> Vec<u8> {
+    let w = blood_cluster.BinaryWriter.with_capacity(32u64 + reason.len())
+    w.variant_prefix(TAG_PROBE_ERROR)
+    w.field_str(FID_REASON, reason)
+    w.into_vec()
+}
+
+priv fn decode_echo_payload(src: [u8]) -> (str, i64) fails { blood_cluster.BinaryError } {
+    let r = blood_cluster.BinaryReader.new(src)
+    let saved = r.enter_default_frame(src)?
+    let text = ""
+    let n = 0i64
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / blood_cluster.FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % blood_cluster.FIELD_WIRE_FACTOR
+        if fid == FID_TEXT && kind == blood_cluster.FIELD_WIRE_SIZED {
+            text = r.read_sized_str(src)?
+        } else if fid == FID_N && kind == blood_cluster.FIELD_WIRE_VARINT {
+            n = r.zigzag_i64(src)?
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    r.exit(saved)
+    (text, n)
+}
+
+priv fn encode_echo_success(echoed: str, doubled: i64, runner: str) -> Vec<u8> {
+    let w = blood_cluster.BinaryWriter.with_capacity(48u64 + echoed.len() + runner.len())
+    // Ascending fnv32 order: runner (0x73c212db) < echoed (0x9ff1c2f5) < doubled (0xbe094704)
+    w.field_str(FID_RUNNER, runner)
+    w.field_str(FID_ECHOED, echoed)
+    w.field_int(FID_DOUBLED, doubled)
+    w.into_vec()
+}
+
+priv fn decode_fail_payload(src: [u8]) -> str fails { blood_cluster.BinaryError } {
+    let r = blood_cluster.BinaryReader.new(src)
+    let saved = r.enter_default_frame(src)?
+    let reason = ""
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / blood_cluster.FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % blood_cluster.FIELD_WIRE_FACTOR
+        if fid == FID_REASON && kind == blood_cluster.FIELD_WIRE_SIZED {
+            reason = r.read_sized_str(src)?
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    r.exit(saved)
+    reason
+}
+
+priv fn decode_count_payload(src: [u8]) -> (i64, i64) fails { blood_cluster.BinaryError } {
+    let r = blood_cluster.BinaryReader.new(src)
+    let saved = r.enter_default_frame(src)?
+    let count = 0i64
+    let delay_ms = 0i64
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / blood_cluster.FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % blood_cluster.FIELD_WIRE_FACTOR
+        if fid == FID_COUNT && kind == blood_cluster.FIELD_WIRE_VARINT {
+            count = r.zigzag_i64(src)?
+        } else if fid == FID_DELAY_MS && kind == blood_cluster.FIELD_WIRE_VARINT {
+            delay_ms = r.zigzag_i64(src)?
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    r.exit(saved)
+    (count, delay_ms)
+}
+
+priv fn decode_compute_payload(src: [u8]) -> (i64, i64) fails { blood_cluster.BinaryError } {
+    let r = blood_cluster.BinaryReader.new(src)
+    let saved = r.enter_default_frame(src)?
+    let seed = 0i64
+    let items = 0i64
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / blood_cluster.FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % blood_cluster.FIELD_WIRE_FACTOR
+        if fid == FID_ITEMS && kind == blood_cluster.FIELD_WIRE_VARINT {
+            items = r.zigzag_i64(src)?
+        } else if fid == FID_SEED && kind == blood_cluster.FIELD_WIRE_VARINT {
+            seed = r.zigzag_i64(src)?
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    r.exit(saved)
+    (seed, items)
+}
+
+priv fn decode_subscribe_payload(src: [u8]) -> (str, i64) fails { blood_cluster.BinaryError } {
+    let r = blood_cluster.BinaryReader.new(src)
+    let saved = r.enter_default_frame(src)?
+    let topic = ""
+    let cells = 0i64
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / blood_cluster.FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % blood_cluster.FIELD_WIRE_FACTOR
+        if fid == FID_TOPIC && kind == blood_cluster.FIELD_WIRE_SIZED {
+            topic = r.read_sized_str(src)?
+        } else if fid == FID_CELLS && kind == blood_cluster.FIELD_WIRE_VARINT {
+            cells = r.zigzag_i64(src)?
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    r.exit(saved)
+    (topic, cells)
+}
+
+priv fn decode_publish_payload(src: [u8]) -> (str, str) fails { blood_cluster.BinaryError } {
+    let r = blood_cluster.BinaryReader.new(src)
+    let saved = r.enter_default_frame(src)?
+    let topic = ""
+    let delta = ""
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / blood_cluster.FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % blood_cluster.FIELD_WIRE_FACTOR
+        if fid == FID_DELTA && kind == blood_cluster.FIELD_WIRE_SIZED {
+            delta = r.read_sized_str(src)?
+        } else if fid == FID_TOPIC && kind == blood_cluster.FIELD_WIRE_SIZED {
+            topic = r.read_sized_str(src)?
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    r.exit(saved)
+    (topic, delta)
+}
+
+priv fn encode_publish_success(delivered: i64, runner: str) -> Vec<u8> {
+    let w = blood_cluster.BinaryWriter.with_capacity(32u64 + runner.len())
+    // Ascending fnv32 order: delivered (0x625c860f) < runner (0x73c212db)
+    w.field_int(FID_DELIVERED, delivered)
+    w.field_str(FID_RUNNER, runner)
+    w.into_vec()
+}
+
+priv fn encode_compute_success(payload: str, checksum: i64, runner: str) -> Vec<u8> {
+    let w = blood_cluster.BinaryWriter.with_capacity(48u64 + payload.len() + runner.len())
+    // Ascending fnv32 order: payload (0x330f77a5) < checksum (0x6015cb92) < runner (0x73c212db)
+    w.field_str(FID_PAYLOAD, payload)
+    w.field_int(FID_CHECKSUM, checksum)
+    w.field_str(FID_RUNNER, runner)
+    w.into_vec()
+}
+
+priv fn encode_zigzag_elem(v: i64) -> Vec<u8> {
+    let w = blood_cluster.BinaryWriter.with_capacity(10u64)
+    w.zigzag_i64(v)
+    w.into_vec()
+}
+
+priv fn build_cells_json(seed: i64, items: i64) -> (str, i64) {
+    let n = if items < 0i64 { 0i64 } else { items }
+    let b = std.bytes.Bytes.with_capacity((n.to_u64() * 48u64) + 32u64)
+    b.push_str("{\"seed\":")
+    b.push_i64(seed)
+    b.push_str(",\"cells\":[")
+    let acc: i64 = seed
+    let i: i64 = 0i64
+    while i < n {
+        if i > 0i64 {
+            b.push_byte(44u8)
+        }
+        let val = (seed + i * 31i64) % 10007i64
+        acc = (acc * 33i64 + val + i) % 1_000_000_007i64
+        b.push_str("{\"i\":")
+        b.push_i64(i)
+        b.push_str(",\"v\":")
+        b.push_i64(val)
+        b.push_str(",\"open\":")
+        b.push_i64(val % 7i64)
+        b.push_byte(125u8)
+        i = i + 1i64
+    }
+    b.push_str("]}")
+    let json_str = try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+    (json_str, acc)
+}
+
+priv fn encode_persisted_echo_success(
+    echoed: str,
+    doubled: i64,
+    executions: i64,
+    runner: str,
+) -> Vec<u8> {
+    let w = blood_cluster.BinaryWriter.with_capacity(64u64 + echoed.len() + runner.len())
+    // Ascending fnv32 order: runner (0x73c212db) < echoed (0x9ff1c2f5) < executions (0xa6c248d2) < doubled (0xbe094704)
+    w.field_str(FID_RUNNER, runner)
+    w.field_str(FID_ECHOED, echoed)
+    w.field_int(FID_EXECUTIONS, executions)
+    w.field_int(FID_DOUBLED, doubled)
+    w.into_vec()
+}
+
+priv fn build_compute_response(seed: i64, items: i64, runner: str) -> Vec<u8> {
+    let (json_str, acc) = build_cells_json(seed, items)
+    encode_compute_success(json_str, acc, runner)
+}
+
+priv fn sleep_cancellable(ms: i64, cancel: std.tasks.CancelToken) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if ms <= 0i64 {
+        return !cancel.is_cancelled()
+    }
+    let remaining = ms
+    while remaining > 0i64 {
+        if cancel.is_cancelled() {
+            return false
+        }
+        let step = if remaining > 5i64 { 5i64 } else { remaining }
+        std.sys.Clock.sleep(std.time.millis(step))
+        remaining = remaining - step
+    }
+    !cancel.is_cancelled()
+}
+
+@derive(std.Json)
+priv struct PersistedEchoInput {
+    text: str,
+    n: i64,
+    idempotencyKey: str,
+}
+
+/// Shared state across `BloodProbe` handlers: cached pre-serialized initial snapshots per topic
+/// + per-entity execution counters for proving `@ClusterSchema.Persisted` idempotency.
+pub struct ProbeEntityState {
+    pub snapshot_cache: Map<str, Vec<u8>>,
+    pub exec_counts: Map<str, i64>,
+}
+
+priv fn release_probe_state(move st: std.sync.Shared<std.sync.Mutex<ProbeEntityState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer BloodProbeEntities(
+    runner_name: str,
+    move state: std.sync.Shared<std.sync.Mutex<ProbeEntityState>>,
+): blood_cluster.EntityDispatch needs { std.sys.Clock, std.tasks.Tasks, blood_cluster.PubSub } {
+    defer release_probe_state(move state)
+
+    fn handle_effect(req: blood_cluster.PartialRequest, _cancel: std.tasks.CancelToken) -> blood_cluster.EntityEffectOutcome {
+        if req.tag == "Echo" {
+            let parsed: Result<(str, i64), blood_cluster.BinaryError> = try {
+                .Ok(decode_echo_payload(req.payload)?)
+            } catch {
+                e => .Err(e)
+            }
+            match parsed {
+                .Ok((text, n)) => {
+                    if text == "__fail__" {
+                        return .Fail { error_body: encode_probe_error("requested failure") }
+                    }
+                    .Success { body: encode_echo_success(text, n * 2i64, runner_name.clone()) }
+                }
+                .Err(e) => .Die { message: "Echo decode failed: $e" }
+            }
+        } else if req.tag == "Fail" {
+            let reason = try { decode_fail_payload(req.payload)? } catch { _ => "error" }
+            .Fail { error_body: encode_probe_error(reason) }
+        } else if req.tag == "VoidOp" {
+            .Success { body: [] }
+        } else if req.tag == "ComputeHash" {
+            let parsed: Result<(i64, i64), blood_cluster.BinaryError> = try {
+                .Ok(decode_compute_payload(req.payload)?)
+            } catch {
+                e => .Err(e)
+            }
+            match parsed {
+                .Ok((seed, items)) => .Success { body: build_compute_response(seed, items, runner_name.clone()) }
+                .Err(e) => .Die { message: "ComputeHash decode failed: $e" }
+            }
+        } else if req.tag == "PublishProjection" {
+            let parsed: Result<(str, str), blood_cluster.BinaryError> = try {
+                .Ok(decode_publish_payload(req.payload)?)
+            } catch {
+                e => .Err(e)
+            }
+            match parsed {
+                .Ok((topic, delta)) => {
+                    let delivered = blood_cluster.PubSub.publish(
+                        topic,
+                        [std.bytes.of_str(delta)],
+                        false,
+                    )
+                    .Success { body: encode_publish_success(delivered.to_i64(), runner_name.clone()) }
+                }
+                .Err(e) => .Die { message: "PublishProjection decode failed: $e" }
+            }
+        } else {
+            .Die { message: "Unknown BloodProbe RPC: ${req.tag}" }
+        }
+    }
+
+    fn open_stream(req: blood_cluster.PartialRequest) -> blood_cluster.StreamMode {
+        if req.tag != "SubscribeProjection" {
+            return .Pull
+        }
+        let parsed: Result<(str, i64), blood_cluster.BinaryError> = try {
+            .Ok(decode_subscribe_payload(req.payload)?)
+        } catch {
+            e => .Err(e)
+        }
+        let (topic, cells) = match parsed {
+            .Ok(pair) => pair
+            .Err(e) => return .Die { message: "SubscribeProjection decode failed: $e" }
+        }
+        // Cache pre-serialized initial snapshot bytes per (topic, cells) so 500 concurrent viewers
+        // serialize ONCE and copy straight onto the kqueue socket (0 worker threads held!).
+        let cache_key = "${topic}#${cells}"
+        let snap_bytes = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.snapshot_cache.get_view(cache_key) is .Some(cached) {
+                return cached.to_owned()
+            }
+            let (json_str, _) = build_cells_json(1i64, cells)
+            let bytes = std.bytes.of_str(json_str)
+            st.snapshot_cache.insert(cache_key, bytes.clone())
+            bytes
+        }
+        .Subscribe {
+            topic,
+            initial_elements: [snap_bytes],
+            inline_elements: false,
+            latest_only: false,
+        }
+    }
+
+    fn handle_stream(
+        req: blood_cluster.PartialRequest,
+        mut sink: blood_cluster.StreamReplySink,
+        cancel: std.tasks.CancelToken,
+    ) -> blood_cluster.EntityStreamOutcome {
+        if req.tag != "CountStream" {
+            return .Die { message: "Unknown BloodProbe stream RPC: ${req.tag}" }
+        }
+        let parsed: Result<(i64, i64), blood_cluster.BinaryError> = try {
+            .Ok(decode_count_payload(req.payload)?)
+        } catch {
+            e => .Err(e)
+        }
+        let (count, delay_ms) = match parsed {
+            .Ok(pair) => pair
+            .Err(e) => return .Die { message: "CountStream decode failed: $e" }
+        }
+        if count < 0i64 {
+            return .Fail { error_body: encode_probe_error("negative count") }
+        }
+        let i: i64 = 0i64
+        while i < count {
+            if cancel.is_cancelled() {
+                return .Interrupt
+            }
+            if i > 0i64 && delay_ms > 0i64 {
+                if !sleep_cancellable(delay_ms, cancel) {
+                    return .Interrupt
+                }
+            }
+            let ok = sink.emit_chunk([encode_zigzag_elem(i)], true)
+            if !ok {
+                return .Interrupt
+            }
+            i = i + 1i64
+        }
+        .Done
+    }
+
+    fn handle_persisted(msg: blood_cluster.PersistedMessage) -> blood_cluster.PersistedOutcome {
+        if msg.tag != "PersistedEcho" {
+            let em = "Unknown persisted RPC: ${msg.tag}"
+            return blood_cluster.PersistedOutcome {
+                exit_json: blood_cluster.json_exit_die(em.clone()),
+                binary: .Die { message: em },
+            }
+        }
+        let parsed: Result<PersistedEchoInput, std.json.Bad> = try {
+            .Ok(std.json.decode<PersistedEchoInput>(msg.payload_json)?)
+        } catch {
+            e => .Err(e)
+        }
+        match parsed {
+            .Ok(inp) => {
+                if inp.text == "__fail__" {
+                    return blood_cluster.PersistedOutcome {
+                        exit_json: blood_cluster.json_exit_fail("{\"_tag\":\"ProbeError\",\"reason\":\"persisted failure\"}"),
+                        binary: .Fail { error_body: encode_probe_error("persisted failure") },
+                    }
+                }
+                let execs = std.sync.Shared.with_mutex(state) { mut st =>
+                    let cur = st.exec_counts.lookup(msg.entity_id) ?? 0i64
+                    let next = cur + 1i64
+                    st.exec_counts.insert(msg.entity_id.clone(), next)
+                    next
+                }
+                let doubled = inp.n * 2i64
+                let val_json = "{\"echoed\":${std.json.encode(inp.text)},\"doubled\":${doubled},\"executions\":${execs},\"runner\":${std.json.encode(runner_name)}}"
+                blood_cluster.PersistedOutcome {
+                    exit_json: blood_cluster.json_exit_success(val_json),
+                    binary: .Success {
+                        body: encode_persisted_echo_success(inp.text, doubled, execs, runner_name.clone()),
+                    },
+                }
+            }
+            .Err(_) => blood_cluster.PersistedOutcome {
+                exit_json: blood_cluster.json_exit_die("Invalid PersistedEcho JSON payload"),
+                binary: .Die { message: "Invalid PersistedEcho JSON payload" },
+            }
+        }
+    }
+
+    fn handle_notify(_env: blood_cluster.Envelope) {}
+    fn on_entity_shutdown(_addr: blood_cluster.EntityAddress) {}
+}
+
+priv struct ProbeArgs {
+    host: str,
+    bind_host: str,
+    port: i32,
+    admin_port: i32,
+    pg_url: str,
+    prefix: str,
+    group: str,
+    shards: i32,
+    name: str,
+    refresh_ms: i64,
+    ready_file: Option<str>,
+    otel_endpoint: Option<str>,
+    otel_protocol: Option<otel.OtlpProtocol>,
+    enable_persisted: bool,
+}
+
+priv fn first_nonempty_env(names: [str]) -> Option<str> needs { std.sys.Env } {
+    for name in names {
+        if std.sys.Env.var(name) is .Some(v) {
+            if !v.is_empty() {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_args() -> ProbeArgs needs { std.sys.Env } {
+    let raw = std.os.args()
+    let env_host = first_nonempty_env(["CLUSTER_RUNNER_HOST", "POD_IP"])
+    let host = env_host.clone() ?? "127.0.0.1"
+    let bind_host_override = first_nonempty_env(["CLUSTER_BIND_HOST"])
+    let port = match std.sys.Env.var("CLUSTER_RUNNER_PORT") {
+        .Some(v) => (try { std.num.parse_i64(v)? } catch { _ => 0i64 }).to_i32()
+        .None => 0i32
+    }
+    let admin_port = match std.sys.Env.var("CLUSTER_ADMIN_PORT") {
+        .Some(v) => (try { std.num.parse_i64(v)? } catch { _ => 0i64 }).to_i32()
+        .None => 0i32
+    }
+    let pg_url = first_nonempty_env([
+        "CLUSTER_DATABASE_DIRECT_URL",
+        "CLUSTER_DATABASE_URL",
+        "DATABASE_URL",
+    ]) ?? ""
+    let default_prefix = match std.sys.Env.var("CLUSTER_TABLE_PREFIX") {
+        .Some(p) if !p.is_empty() => p
+        _ => match std.sys.Env.var("CLUSTER_SLOT") {
+            .Some(slot) if slot == "b" => "cluster_b"
+            _ => "cluster"
+        }
+    }
+    let prefix = default_prefix
+    let group = std.sys.Env.var("CLUSTER_SHARD_GROUP") ?? "blood"
+    let shards = 300i32
+    let name = std.sys.Env.var("POD_NAME") ?? "blood-runner"
+    let refresh_ms = 500i64
+    let ready_file: Option<str> = .None
+    let otel_endpoint: Option<str> = .None
+    let otel_protocol: Option<otel.OtlpProtocol> = .None
+    let enable_persisted = true
+
+    let i = 0u64
+    while i < raw.len() {
+        let flag = raw[i]
+        if flag == "--no-persisted" {
+            enable_persisted = false
+            i = i + 1u64
+            continue()
+        }
+        if i + 1u64 < raw.len() {
+            let val = raw[i + 1u64].clone()
+            if flag == "--host" {
+                host = val
+                i = i + 2u64
+                continue()
+            } else if flag == "--bind-host" {
+                bind_host_override = .Some(val)
+                i = i + 2u64
+                continue()
+            } else if flag == "--port" {
+                let p = try { std.num.parse_i64(val)? } catch { _ => 0i64 }
+                port = p.to_i32()
+                i = i + 2u64
+                continue()
+            } else if flag == "--admin-port" {
+                let p = try { std.num.parse_i64(val)? } catch { _ => 0i64 }
+                admin_port = p.to_i32()
+                i = i + 2u64
+                continue()
+            } else if flag == "--pg-url" {
+                pg_url = val
+                i = i + 2u64
+                continue()
+            } else if flag == "--prefix" {
+                prefix = val
+                i = i + 2u64
+                continue()
+            } else if flag == "--group" {
+                group = val
+                i = i + 2u64
+                continue()
+            } else if flag == "--shards" {
+                let n = try { std.num.parse_i64(val)? } catch { _ => 300i64 }
+                shards = n.to_i32()
+                i = i + 2u64
+                continue()
+            } else if flag == "--name" {
+                name = val
+                i = i + 2u64
+                continue()
+            } else if flag == "--refresh-ms" {
+                refresh_ms = try { std.num.parse_i64(val)? } catch { _ => 500i64 }
+                i = i + 2u64
+                continue()
+            } else if flag == "--ready-file" {
+                ready_file = .Some(val)
+                i = i + 2u64
+                continue()
+            } else if flag == "--otel-endpoint" {
+                otel_endpoint = .Some(val)
+                i = i + 2u64
+                continue()
+            } else if flag == "--otel-protocol" {
+                otel_protocol = .Some(blood_cluster.parse_otlp_protocol(val))
+                i = i + 2u64
+                continue()
+            }
+        }
+        i = i + 1u64
+    }
+    let bind_host = match bind_host_override {
+        .Some(bh) => bh
+        .None => if env_host.is_some() && host != "127.0.0.1" && host != "localhost" { "0.0.0.0" } else { host.clone() }
+    }
+    ProbeArgs {
+        host,
+        bind_host,
+        port,
+        admin_port,
+        pg_url,
+        prefix,
+        group,
+        shards,
+        name,
+        refresh_ms,
+        ready_file,
+        otel_endpoint,
+        otel_protocol,
+        enable_persisted,
+    }
+}
+
+priv fn serve_task_fn(
+    ch: std.sync.Channel<blood_cluster.RunnerServer>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    blood_cluster.RunnerStorage,
+    blood_cluster.MessageStorage,
+    blood_cluster.ClusterTracer,
+    blood_cluster.EntityDispatch,
+} {
+    let srv_res: Result<blood_cluster.RunnerServer, std.sync.ChannelClosed> = try {
+        .Ok(ch.recv()?)
+    } catch {
+        e => .Err(e)
+    }
+    if move srv_res is .Ok(srv) {
+        let _ = try { srv.serve()? } catch { _ => () }
+    }
+}
+
+priv fn drain_probe_srv_ch(move ch: std.sync.Channel<blood_cluster.RunnerServer>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        blood_cluster.RunnerServer.drop_unstarted(move item)
+    }
+}
+
+priv fn serve_admin_task_fn(
+    ch: std.sync.Channel<blood_cluster.AdminServer>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let res: Result<blood_cluster.AdminServer, std.sync.ChannelClosed> = try {
+        .Ok(ch.recv()?)
+    } catch {
+        e => .Err(e)
+    }
+    if move res is .Ok(srv) {
+        srv.serve()
+    }
+}
+
+priv fn drain_probe_admin_ch(move ch: std.sync.Channel<blood_cluster.AdminServer>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        blood_cluster.AdminServer.drop_unstarted(move item)
+    }
+}
+
+priv fn run_probe_server(
+    args: ProbeArgs,
+    sig_watcher: std.sys.SignalWatcher,
+    move tracer_obs: Option<std.sync.Shared<std.sync.Mutex<blood_cluster.OtelTracerInner>>>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    blood_cluster.RunnerStorage,
+    blood_cluster.MessageStorage,
+    blood_cluster.ClusterTracer,
+} {
+    defer {
+        if move tracer_obs is .Some(t) {
+            blood_cluster.otel_tracer_release(move t)
+        }
+    }
+    let cfg = blood_cluster.ShardingConfig {
+        address: blood_cluster.RunnerAddress { host: args.host.clone(), port: args.port },
+        groups: [args.group.clone()],
+        shards_per_group: args.shards,
+        refresh_assignments_ms: args.refresh_ms,
+        shard_lock_refresh_ms: 5_000i64,
+        shard_lock_expiration_ms: 35_000i64,
+        assignment_refresh_cooldown_ms: 100i64,
+        demand_pickup_interval_ms: 50i64,
+    }
+    let sharding = blood_cluster.sharding_new(move cfg)
+    let sharding_obs = sharding.share()
+    defer blood_cluster.sharding_release(move sharding_obs)
+
+    let admin_ch = std.sync.Channel.new<blood_cluster.AdminServer>(1u64)
+    defer drain_probe_admin_ch(move admin_ch)
+    let admin_stop: Option<std.tasks.CancelSource> = .None
+    defer {
+        if move admin_stop is .Some(s) {
+            s.cancel()
+            std.tasks.CancelSource.close(move s)
+        }
+    }
+    let bound_admin_port: u16 = 0u16
+    if args.admin_port > 0i32 {
+        let admin_sharding = sharding.share()
+        let admin_tracer = std.mem.take(mut tracer_obs)
+        let admin_res: Result<blood_cluster.AdminServer, blood_cluster.ServerError> = try {
+            .Ok(blood_cluster.AdminServer.bind(
+                args.bind_host.clone(),
+                args.admin_port,
+                args.name.clone(),
+                args.group.clone(),
+                move admin_sharding,
+                move admin_tracer,
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        match move admin_res {
+            .Ok(asrv) => {
+                bound_admin_port = asrv.port
+                let s = asrv.shutdown_handle()
+                let prev = std.mem.replace(mut admin_stop, .Some(move s))
+                if move prev is .Some(old) {
+                    std.tasks.CancelSource.close(move old)
+                }
+                match admin_ch.try_send(move asrv) {
+                    .Ok(()) => ()
+                    .Err(.Full { item }) | .Err(.Closed { item }) => blood_cluster.AdminServer.drop_unstarted(move item)
+                }
+            }
+            .Err(e) => {
+                blood_cluster.sharding_release(move sharding)
+                std.sys.Stdio.eprintln("error: admin bind failed: $e")
+                return 1u8
+            }
+        }
+    }
+    std.sync.Channel.close(admin_ch)
+
+    let pubsub_hub = blood_cluster.sharding_pubsub_hub(sharding)
+    let probe_state = std.sync.Shared.new_mutex(ProbeEntityState {
+        snapshot_cache: Map.new(),
+        exec_counts: Map.new(),
+    })
+
+    let srv_res: Result<blood_cluster.RunnerServer, blood_cluster.ServerError> = try {
+        .Ok(blood_cluster.RunnerServer.bind(args.bind_host.clone(), args.port, move sharding)?)
+    } catch {
+        e => .Err(e)
+    }
+    let srv = match move srv_res {
+        .Ok(s) => s
+        .Err(e) => {
+            blood_cluster.pubsub_hub_release(move pubsub_hub)
+            std.sync.Shared.release_mutex(move probe_state)
+            std.sys.Stdio.eprintln("error: bind failed: $e")
+            return 1u8
+        }
+    }
+    let bound_port = srv.port
+    let stop = srv.shutdown_handle()
+    defer {
+        stop.cancel()
+        std.tasks.CancelSource.close(move stop)
+    }
+
+    let srv_ch = std.sync.Channel.new<blood_cluster.RunnerServer>(1u64)
+    defer drain_probe_srv_ch(move srv_ch)
+    match srv_ch.try_send(move srv) {
+        .Ok(()) => ()
+        .Err(.Full { item }) | .Err(.Closed { item }) => blood_cluster.RunnerServer.drop_unstarted(move item)
+    }
+    std.sync.Channel.close(srv_ch)
+
+    provide {
+        blood_cluster.LivePubSub(move pubsub_hub),
+        BloodProbeEntities(args.name.clone(), move probe_state),
+    } {
+        scope {
+            let admin_task = fork {
+                serve_admin_task_fn(admin_ch)
+            }
+            let srv_task = fork {
+                serve_task_fn(srv_ch)
+            }
+            let waited_ms = 0i64
+            while !blood_cluster.sharding_is_started(sharding_obs) && waited_ms < 10_000i64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                waited_ms = waited_ms + 5i64
+            }
+            let ready_json = "{\"host\":${std.json.encode(args.host)},\"port\":${bound_port},\"adminPort\":${bound_admin_port},\"name\":${std.json.encode(args.name)},\"group\":${std.json.encode(args.group)},\"shards\":${blood_cluster.sharding_acquired_shard_count(sharding_obs)}}\n"
+            if args.ready_file is .Some(path) {
+                let _ = try std.sys.write_text(path, ready_json)
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(ready_json))
+
+            loop () {
+                let sig = try { std.sys.Signals.wait(sig_watcher, .Some(100_000_000u64))? } catch { _ => .None }
+                if sig.is_some() {
+                    break
+                }
+                continue()
+            }
+            stop.cancel()
+            if admin_stop is .Some(as) {
+                as.cancel()
+            }
+            std.tasks.Task.join_ok(move srv_task)
+            std.tasks.Task.join_ok(move admin_task)
+        }
+    }
+    0u8
+}
+
+priv fn run_with_tracer(
+    args: ProbeArgs,
+    sig_watcher: std.sys.SignalWatcher,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    blood_cluster.RunnerStorage,
+    blood_cluster.MessageStorage,
+} {
+    if blood_cluster.otel_config_from_env(args.name.clone(), args.otel_endpoint.clone(), args.otel_protocol.clone()) is .Some(otel_cfg) {
+        let tracer_st = blood_cluster.otel_tracer_new(otel_cfg)
+        let tracer_bg = tracer_st.share()
+        let tracer_obs = tracer_st.share()
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            blood_cluster.OtelClusterTracer(move tracer_st),
+        } {
+            let code: u8 = 0u8
+            scope {
+                let exporter_task = fork {
+                    blood_cluster.otel_tracer_run_exporter(tracer_bg)
+                }
+                code = run_probe_server(args, sig_watcher, .Some(tracer_obs.share()))
+                blood_cluster.otel_tracer_stop(tracer_obs)
+                std.tasks.Task.join_ok(move exporter_task)
+            }
+            blood_cluster.otel_tracer_release(move tracer_bg)
+            blood_cluster.otel_tracer_release(move tracer_obs)
+            return code
+        }
+    }
+    provide { blood_cluster.ClusterTracer.Null } {
+        run_probe_server(args, sig_watcher, .None)
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+} {
+    let args = parse_args()
+    if args.pg_url.is_empty() {
+        std.sys.Stdio.eprintln("error: pass --pg-url <postgres://...> or set DATABASE_URL")
+        return 2u8
+    }
+    let pg_cfg_res: Result<pg.Config, pg.Error> = try {
+        .Ok(pg.Config.from_url(args.pg_url)?)
+    } catch {
+        e => .Err(e)
+    }
+    let pg_cfg = match pg_cfg_res {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: invalid --pg-url: $e")
+            return 2u8
+        }
+    }
+    let pg_store_res: Result<blood_cluster.PgStorage, blood_cluster.StorageError> = try {
+        .Ok(blood_cluster.PgStorage.connect(pg_cfg.clone(), blood_cluster.PgStorageConfig {
+            prefix: args.prefix.clone(),
+            expiration_secs: 35i64,
+            migrate: true,
+        })?)
+    } catch {
+        e => .Err(e)
+    }
+    let pg_store = match move pg_store_res {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: pg connect failed: $e")
+            return 1u8
+        }
+    }
+    defer blood_cluster.PgStorage.close(move pg_store)
+
+    let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        .Ok(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        e => .Err(e)
+    }
+    let sig_watcher = match move sig_res {
+        .Ok(w) => w
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: failed to open signal watcher")
+            return 1u8
+        }
+    }
+    defer {
+        let _ = try std.sys.SignalWatcher.close(move sig_watcher)
+    }
+
+    if args.enable_persisted {
+        let msg_store_res: Result<blood_cluster.PgMessageStorage, blood_cluster.StorageError> = try {
+            .Ok(blood_cluster.PgMessageStorage.connect(pg_cfg, blood_cluster.PgMessageStorageConfig {
+                prefix: args.prefix.clone(),
+                migrate: true,
+            })?)
+        } catch {
+            e => .Err(e)
+        }
+        let msg_store = match move msg_store_res {
+            .Ok(s) => s
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: pg message storage connect failed: $e")
+                return 1u8
+            }
+        }
+        defer blood_cluster.PgMessageStorage.close(move msg_store)
+        let pg_inner = pg_store.share_inner()
+        let msg_pool = msg_store.share_pool()
+        let msg_mt = msg_store.messages_table.clone()
+        let msg_rt = msg_store.replies_table.clone()
+        provide {
+            std.tasks.PoolTasks,
+            blood_cluster.PgRunnerStorage(move pg_inner),
+            blood_cluster.PgMessageStorageLayer(move msg_pool, msg_mt, msg_rt),
+        } {
+            return run_with_tracer(args, sig_watcher)
+        }
+    }
+    let pg_inner = pg_store.share_inner()
+    provide {
+        std.tasks.PoolTasks,
+        blood_cluster.PgRunnerStorage(move pg_inner),
+        blood_cluster.MessageStorage.Null,
+    } {
+        run_with_tracer(args, sig_watcher)
+    }
+}

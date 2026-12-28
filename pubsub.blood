@@ -1,0 +1,880 @@
+namespace blood_cluster
+
+// Non-blocking reactor-owned Pub/Sub stream hub for Effect Cluster `Runners.Rpcs.Stream`.
+//
+// Unlike pull streams (which hold a worker task while open), subscribed streams register
+// in `PubSubHub` and release their worker immediately — holding ZERO worker threads per
+// open viewer. Broadcasts pre-encode the chunk `values` payload ONCE into a ref-counted
+// `payload_table` entry shared by ID across all queued subscribers (no per-viewer payload
+// clones), support both FIFO delta streams (`latest_only: false`) and conflating state
+// projection streams (`latest_only: true`, like Effect `SubscriptionRef`), enforce
+// per-subscriber `RpcMessage.Ack` backpressure, and flush directly through the single
+// kqueue/epoll reactor.
+
+/// Key uniquely identifying one active stream subscription on one TCP connection.
+@derive(Eq, Hash)
+pub struct SubKey {
+    pub conn_id: u64,
+    pub rpc_id: RpcId,
+}
+
+/// Action returned by `EntityDispatch.open_stream` deciding whether a `Stream` RPC
+/// runs as a pull worker or attaches as a zero-thread reactor pub/sub subscription.
+pub enum StreamMode {
+    /// Run `EntityDispatch.handle_stream` on a dedicated stream worker.
+    Pull,
+    /// Attach to `PubSubHub` on `topic` (0 worker threads held while subscribed!).
+    /// `initial_elements` (if non-empty) are pushed immediately as chunk sequence 0.
+    /// Set `latest_only: true` for full-state projection streams so slow viewers conflate
+    /// superseded snapshots instead of queuing historical frames.
+    Subscribe {
+        topic: str,
+        initial_elements: Vec<Vec<u8>>,
+        inline_elements: bool,
+        latest_only: bool,
+    },
+    /// Reject the stream immediately with a typed SchemaBinary error body.
+    Fail { error_body: Vec<u8> },
+    /// Reject the stream immediately with a defect message.
+    Die { message: str },
+}
+
+priv struct RefCountedBatch {
+    refs: u64,
+    values_bytes: Vec<u8>,
+}
+
+priv struct SubEntry {
+    key: SubKey,
+    request_id: i64,
+    shard_key: str,
+    topic: str,
+    sequence: i32,
+    awaiting_ack: bool,
+    latest_only: bool,
+    pending_latest: Option<u64>,
+    pending: Vec<u64>,
+    pending_head: u64,
+}
+
+priv const MAX_PENDING_BATCHES_PER_SUB: u64 = 64u64
+
+pub linear struct PubSubHubInner {
+    subs: Map<SubKey, SubEntry>,
+    by_topic: Map<str, Vec<SubKey>>,
+    by_conn: Map<u64, Vec<SubKey>>,
+    by_shard: Map<str, Vec<SubKey>>,
+    payload_table: Map<u64, RefCountedBatch>,
+    next_batch_id: u64,
+    out: Option<std.sync.Sink<OutboundFrame>>,
+    waker: Option<std.sys.Waker>,
+    next_reply_seq: i64,
+}
+
+priv fn release_pubsub_inner(move st: PubSubHubInner) {
+    let PubSubHubInner { out, waker, .. } = move st
+    if move out is .Some(s) {
+        std.sync.Sink.release(move s)
+    }
+    if move waker is .Some(w) {
+        std.sys.Waker.release(move w)
+    }
+}
+
+/// Creates a shareable, thread-safe `PubSubHub`.
+pub fn pubsub_hub_new() -> std.sync.Shared<std.sync.Mutex<PubSubHubInner>> {
+    std.sync.Shared.new_mutex(PubSubHubInner {
+        subs: Map.new(),
+        by_topic: Map.new(),
+        by_conn: Map.new(),
+        by_shard: Map.new(),
+        payload_table: Map.new(),
+        next_batch_id: 1u64,
+        out: .None,
+        waker: .None,
+        next_reply_seq: 1i64,
+    })
+}
+
+/// Releases a `PubSubHub` handle cleanly.
+pub fn pubsub_hub_release(move hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>) {
+    std.sync.Shared.release_mutex_with(move hub) { move st =>
+        release_pubsub_inner(move st)
+    }
+}
+
+/// Attaches the reactor's outbound channel + `Waker` so publishes wake `Poll` directly.
+pub fn pubsub_attach_reactor(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    move out: std.sync.Sink<OutboundFrame>,
+    move waker: std.sys.Waker,
+) {
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        let old_out = std.mem.replace(mut st.out, .Some(move out))
+        if move old_out is .Some(s) {
+            std.sync.Sink.release(move s)
+        }
+        let old_w = std.mem.replace(mut st.waker, .Some(move waker))
+        if move old_w is .Some(w) {
+            std.sys.Waker.release(move w)
+        }
+    }
+}
+
+/// Detaches the reactor handles during graceful server shutdown.
+pub fn pubsub_detach_reactor(hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>) {
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        let old_out = std.mem.take(mut st.out)
+        if move old_out is .Some(s) {
+            std.sync.Sink.release(move s)
+        }
+        let old_w = std.mem.take(mut st.waker)
+        if move old_w is .Some(w) {
+            std.sys.Waker.release(move w)
+        }
+    }
+}
+
+priv fn alloc_reply_id_locked(mut st: PubSubHubInner, now_ms: i64) -> i64 {
+    let seq = (st.next_reply_seq % 4096i64).to_i32()
+    st.next_reply_seq = st.next_reply_seq + 1i64
+    make_snowflake(now_ms, 0i32, seq)
+}
+
+priv fn release_batch_locked(mut st: PubSubHubInner, batch_id: u64) {
+    if st.payload_table.remove(batch_id) is .Some(batch) {
+        if batch.refs > 1u64 {
+            st.payload_table.insert(batch_id, RefCountedBatch {
+                refs: batch.refs - 1u64,
+                values_bytes: batch.values_bytes,
+            })
+        }
+    }
+}
+
+priv fn release_entry_batches_locked(mut st: PubSubHubInner, entry: SubEntry) {
+    if entry.pending_latest is .Some(bid) {
+        release_batch_locked(mut st, bid)
+    }
+    let i = entry.pending_head
+    while i < entry.pending.len() {
+        release_batch_locked(mut st, entry.pending[i])
+        i = i + 1u64
+    }
+}
+
+priv fn index_push_str(mut idx: Map<str, Vec<SubKey>>, k: str, val: SubKey) {
+    let list = match idx.remove(k) {
+        .Some(existing) => existing
+        .None => []
+    }
+    list.push(val.clone())
+    idx.insert(k.clone(), list)
+}
+
+priv fn index_push_u64(mut idx: Map<u64, Vec<SubKey>>, k: u64, val: SubKey) {
+    let list = match idx.remove(k) {
+        .Some(existing) => existing
+        .None => []
+    }
+    list.push(val.clone())
+    idx.insert(k, list)
+}
+
+priv fn encode_sub_chunk_wire_raw(
+    rpc_id: RpcId,
+    request_id: i64,
+    reply_id: i64,
+    seq: i32,
+    values_bytes: [u8],
+) -> Vec<u8> {
+    let reply_frame = encode_reply_chunk_raw_values(request_id, reply_id, seq, values_bytes)
+    let chunk_payload = encode_runner_stream_chunk([reply_frame])
+    encode_rpc_message(.Chunk {
+        request_id: rpc_id.clone(),
+        values: chunk_payload,
+    })
+}
+
+priv fn encode_sub_interrupt_frames(rpc_id: RpcId, request_id: i64, reply_id: i64) -> (Vec<u8>, Vec<u8>) {
+    let reply_frame = encode_reply_with_exit_interrupt(request_id, reply_id)
+    let chunk_payload = encode_runner_stream_chunk([reply_frame])
+    let chunk_wire = encode_rpc_message(.Chunk {
+        request_id: rpc_id.clone(),
+        values: chunk_payload,
+    })
+    let exit_wire = encode_rpc_message(.Exit {
+        request_id: rpc_id.clone(),
+        exit: encode_runner_void_exit_ok(),
+    })
+    (chunk_wire, exit_wire)
+}
+
+/// Registers a non-blocking subscription on `topic` and immediately emits `initial_elements`
+/// (if non-empty) as sequence 0. Returns `true` if registered cleanly.
+pub fn pubsub_subscribe(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    conn_id: u64,
+    rpc_id: RpcId,
+    request_id: i64,
+    shard_key: str,
+    topic: str,
+    initial_elements: Vec<Vec<u8>>,
+    inline_elements: bool,
+    latest_only: bool,
+) -> bool needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let key = SubKey { conn_id, rpc_id: rpc_id.clone() }
+    let has_init = initial_elements.len() > 0u64
+    let init_values: Vec<u8> = if has_init {
+        encode_chunk_values(initial_elements, inline_elements)
+    } else {
+        []
+    }
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        let seq = 0i32
+        let awaiting = false
+        if has_init {
+            let reply_id = alloc_reply_id_locked(mut st, now_ms)
+            let wire = encode_sub_chunk_wire_raw(
+                rpc_id.clone(),
+                request_id,
+                reply_id,
+                0i32,
+                init_values.view_of(),
+            )
+            if st.out is .Some(ref_out) {
+                let _ = ref_out.try_send(OutboundFrame { conn_id, data: move wire })
+                if st.waker is .Some(w) {
+                    w.wake()
+                }
+            }
+            seq = 1i32
+            awaiting = true
+        }
+        let entry = SubEntry {
+            key: key.clone(),
+            request_id,
+            shard_key: shard_key.clone(),
+            topic: topic.clone(),
+            sequence: seq,
+            awaiting_ack: awaiting,
+            latest_only,
+            pending_latest: .None,
+            pending: [],
+            pending_head: 0u64,
+        }
+        if st.subs.remove(key) is .Some(old_entry) {
+            release_entry_batches_locked(mut st, old_entry)
+        }
+        st.subs.insert(key.clone(), entry)
+        index_push_str(mut st.by_topic, topic, key.clone())
+        index_push_u64(mut st.by_conn, conn_id, key.clone())
+        index_push_str(mut st.by_shard, shard_key, key)
+        true
+    }
+}
+
+/// Broadcasts `element_bodies` to every subscriber on `topic` with per-subscriber Ack backpressure.
+/// Pre-encodes the chunk payload ONCE and stores at most ONE ref-counted copy in `payload_table`
+/// across all awaiting-Ack subscribers (conflating superseded frames when `latest_only: true`).
+/// Calls `waker.wake()` at most once for the whole batch. Returns number of subscribers notified.
+pub fn pubsub_publish(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    topic: str,
+    element_bodies: Vec<Vec<u8>>,
+    inline_elements: bool,
+) -> u64 needs { std.sys.Clock } {
+    if element_bodies.len() == 0u64 {
+        return 0u64
+    }
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let values_bytes = encode_chunk_values(element_bodies, inline_elements)
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        let keys_opt = st.by_topic.remove(topic)
+        let .Some(keys) = keys_opt else {
+            return 0u64
+        }
+        let batch_id = st.next_batch_id
+        st.next_batch_id = st.next_batch_id + 1u64
+        let queued_refs = 0u64
+        let live_keys: Vec<SubKey> = Vec.with_capacity(keys.len())
+        let per_conn: Map<u64, std.bytes.Bytes> = Map.new()
+        let conn_order: Vec<u64> = []
+        let notified = 0u64
+        for k in keys.view_of() {
+            if st.subs.remove(k) is .Some(entry) {
+                if entry.topic == topic {
+                    live_keys.push(k.clone())
+                    notified = notified + 1u64
+                    if !entry.awaiting_ack {
+                        let reply_id = alloc_reply_id_locked(mut st, now_ms)
+                        let wire = encode_sub_chunk_wire_raw(
+                            entry.key.rpc_id.clone(),
+                            entry.request_id,
+                            reply_id,
+                            entry.sequence,
+                            values_bytes.view_of(),
+                        )
+                        let cid = entry.key.conn_id
+                        let cbuf = match per_conn.remove(cid) {
+                            .Some(existing) => existing
+                            .None => {
+                                conn_order.push(cid)
+                                std.bytes.Bytes.with_capacity(wire.len() * 4u64)
+                            }
+                        }
+                        cbuf.push_bytes(wire.view_of())
+                        per_conn.insert(cid, cbuf)
+                        st.subs.insert(k.clone(), SubEntry {
+                            key: entry.key,
+                            request_id: entry.request_id,
+                            shard_key: entry.shard_key,
+                            topic: entry.topic,
+                            sequence: entry.sequence + 1i32,
+                            awaiting_ack: true,
+                            latest_only: entry.latest_only,
+                            pending_latest: entry.pending_latest,
+                            pending: entry.pending,
+                            pending_head: entry.pending_head,
+                        })
+                    } else if entry.latest_only {
+                        if entry.pending_latest is .Some(old_id) {
+                            release_batch_locked(mut st, old_id)
+                        }
+                        queued_refs = queued_refs + 1u64
+                        st.subs.insert(k.clone(), SubEntry {
+                            key: entry.key,
+                            request_id: entry.request_id,
+                            shard_key: entry.shard_key,
+                            topic: entry.topic,
+                            sequence: entry.sequence,
+                            awaiting_ack: true,
+                            latest_only: true,
+                            pending_latest: .Some(batch_id),
+                            pending: entry.pending,
+                            pending_head: entry.pending_head,
+                        })
+                    } else {
+                        let pend = entry.pending
+                        let head = entry.pending_head
+                        let queued = if pend.len() > head { pend.len() - head } else { 0u64 }
+                        if queued >= MAX_PENDING_BATCHES_PER_SUB {
+                            let old_id = pend[head]
+                            release_batch_locked(mut st, old_id)
+                            head = head + 1u64
+                            if head > 32u64 {
+                                pend = pend.slice(head, pend.len())
+                                head = 0u64
+                            }
+                        }
+                        pend.push(batch_id)
+                        queued_refs = queued_refs + 1u64
+                        st.subs.insert(k.clone(), SubEntry {
+                            key: entry.key,
+                            request_id: entry.request_id,
+                            shard_key: entry.shard_key,
+                            topic: entry.topic,
+                            sequence: entry.sequence,
+                            awaiting_ack: true,
+                            latest_only: false,
+                            pending_latest: .None,
+                            pending: pend,
+                            pending_head: head,
+                        })
+                    }
+                } else {
+                    st.subs.insert(k.clone(), entry)
+                }
+            }
+        }
+        if queued_refs > 0u64 {
+            st.payload_table.insert(batch_id, RefCountedBatch {
+                refs: queued_refs,
+                values_bytes,
+            })
+        }
+        if live_keys.len() > 0u64 {
+            st.by_topic.insert(topic.clone(), live_keys)
+        }
+        let sent_any = false
+        if st.out is .Some(ref_out) {
+            for cid in conn_order {
+                if per_conn.remove(cid) is .Some(cbuf) {
+                    if cbuf.len() > 0u64 {
+                        let _ = ref_out.try_send(OutboundFrame {
+                            conn_id: cid,
+                            data: cbuf.into_vec(),
+                        })
+                        sent_any = true
+                    }
+                }
+            }
+        }
+        if sent_any {
+            if st.waker is .Some(w) {
+                w.wake()
+            }
+        }
+        notified
+    }
+}
+
+priv fn pubsub_on_ack_locked(
+    mut st: PubSubHubInner,
+    conn_id: u64,
+    rpc_id: RpcId,
+    now_ms: i64,
+) -> (bool, Option<Vec<u8>>) {
+    let key = SubKey { conn_id, rpc_id: rpc_id.clone() }
+    let .Some(entry) = st.subs.remove(key) else {
+        return (false, .None)
+    }
+    if entry.latest_only {
+        if entry.pending_latest is .Some(bid) {
+            let wire_opt: Option<Vec<u8>> = match st.payload_table.remove(bid) {
+                .Some(batch) => {
+                    let reply_id = alloc_reply_id_locked(mut st, now_ms)
+                    let wire = encode_sub_chunk_wire_raw(
+                        entry.key.rpc_id.clone(),
+                        entry.request_id,
+                        reply_id,
+                        entry.sequence,
+                        batch.values_bytes.view_of(),
+                    )
+                    if batch.refs > 1u64 {
+                        st.payload_table.insert(bid, RefCountedBatch {
+                            refs: batch.refs - 1u64,
+                            values_bytes: batch.values_bytes,
+                        })
+                    }
+                    .Some(wire)
+                }
+                .None => .None
+            }
+            if wire_opt is .Some(wire) {
+                st.subs.insert(key, SubEntry {
+                    key: entry.key,
+                    request_id: entry.request_id,
+                    shard_key: entry.shard_key,
+                    topic: entry.topic,
+                    sequence: entry.sequence + 1i32,
+                    awaiting_ack: true,
+                    latest_only: true,
+                    pending_latest: .None,
+                    pending: entry.pending,
+                    pending_head: entry.pending_head,
+                })
+                return (true, .Some(wire))
+            }
+        }
+        st.subs.insert(key, SubEntry {
+            key: entry.key,
+            request_id: entry.request_id,
+            shard_key: entry.shard_key,
+            topic: entry.topic,
+            sequence: entry.sequence,
+            awaiting_ack: false,
+            latest_only: true,
+            pending_latest: .None,
+            pending: entry.pending,
+            pending_head: entry.pending_head,
+        })
+        return (true, .None)
+    }
+    if entry.pending_head < entry.pending.len() {
+        let bid = entry.pending[entry.pending_head]
+        let next_head = entry.pending_head + 1u64
+        let pend = entry.pending
+        if next_head >= pend.len() {
+            pend.clear()
+            next_head = 0u64
+        } else if next_head >= 32u64 {
+            pend = pend.slice(next_head, pend.len())
+            next_head = 0u64
+        }
+        let wire_opt: Option<Vec<u8>> = match st.payload_table.remove(bid) {
+            .Some(batch) => {
+                let reply_id = alloc_reply_id_locked(mut st, now_ms)
+                let wire = encode_sub_chunk_wire_raw(
+                    entry.key.rpc_id.clone(),
+                    entry.request_id,
+                    reply_id,
+                    entry.sequence,
+                    batch.values_bytes.view_of(),
+                )
+                if batch.refs > 1u64 {
+                    st.payload_table.insert(bid, RefCountedBatch {
+                        refs: batch.refs - 1u64,
+                        values_bytes: batch.values_bytes,
+                    })
+                }
+                .Some(wire)
+            }
+            .None => .None
+        }
+        if wire_opt is .Some(wire) {
+            st.subs.insert(key, SubEntry {
+                key: entry.key,
+                request_id: entry.request_id,
+                shard_key: entry.shard_key,
+                topic: entry.topic,
+                sequence: entry.sequence + 1i32,
+                awaiting_ack: true,
+                latest_only: false,
+                pending_latest: .None,
+                pending: pend,
+                pending_head: next_head,
+            })
+            return (true, .Some(wire))
+        }
+        st.subs.insert(key, SubEntry {
+            key: entry.key,
+            request_id: entry.request_id,
+            shard_key: entry.shard_key,
+            topic: entry.topic,
+            sequence: entry.sequence,
+            awaiting_ack: false,
+            latest_only: false,
+            pending_latest: .None,
+            pending: pend,
+            pending_head: next_head,
+        })
+        return (true, .None)
+    }
+    st.subs.insert(key, SubEntry {
+        key: entry.key,
+        request_id: entry.request_id,
+        shard_key: entry.shard_key,
+        topic: entry.topic,
+        sequence: entry.sequence,
+        awaiting_ack: false,
+        latest_only: false,
+        pending_latest: .None,
+        pending: entry.pending,
+        pending_head: entry.pending_head,
+    })
+    (true, .None)
+}
+
+/// Handles `RpcMessage.Ack` for a reactor pub/sub subscription.
+/// Returns `(handled, next_wire_frame)` — if `next_wire_frame` is `Some`, the reactor writes it directly!
+pub fn pubsub_on_ack(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    conn_id: u64,
+    rpc_id: RpcId,
+) -> (bool, Option<Vec<u8>>) needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        pubsub_on_ack_locked(mut st, conn_id, rpc_id, now_ms)
+    }
+}
+
+/// Handles a batch of `RpcMessage.Ack` frames on one connection under a single mutex lock,
+/// coalescing all next outbound wire frames into one contiguous buffer and returning any
+/// unhandled non-PubSub `RpcId`s for the pull-stream registry.
+pub fn pubsub_on_ack_batch(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    conn_id: u64,
+    rpc_ids: Vec<RpcId>,
+) -> (Vec<u8>, Vec<RpcId>) needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let out = std.bytes.Bytes.with_capacity(rpc_ids.len() * 64u64)
+    let unhandled: Vec<RpcId> = []
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        for rpc_id in rpc_ids {
+            let (handled, wire_opt) = pubsub_on_ack_locked(mut st, conn_id, rpc_id.clone(), now_ms)
+            if handled {
+                if wire_opt is .Some(wire) {
+                    out.push_bytes(wire.view_of())
+                }
+            } else {
+                unhandled.push(rpc_id.clone())
+            }
+        }
+    }
+    (out.into_vec(), unhandled)
+}
+
+/// Cancels a reactor pub/sub subscription on `RpcMessage.Interrupt`.
+/// Returns `Some((chunk_with_exit_wire, exit_void_wire))` if `(conn_id, rpc_id)` was a pub/sub stream.
+pub fn pubsub_on_interrupt(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    conn_id: u64,
+    rpc_id: RpcId,
+) -> Option<(Vec<u8>, Vec<u8>)> needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let key = SubKey { conn_id, rpc_id: rpc_id.clone() }
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        let .Some(entry) = st.subs.remove(key) else {
+            return .None
+        }
+        let reply_id = alloc_reply_id_locked(mut st, now_ms)
+        let frames = encode_sub_interrupt_frames(entry.key.rpc_id.clone(), entry.request_id, reply_id)
+        release_entry_batches_locked(mut st, entry)
+        .Some(frames)
+    }
+}
+
+/// Drops all pub/sub subscriptions owned by a closed TCP connection.
+pub fn pubsub_close_connection(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    conn_id: u64,
+) {
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        if st.by_conn.remove(conn_id) is .Some(keys) {
+            for k in keys.view_of() {
+                if st.subs.remove(k) is .Some(entry) {
+                    release_entry_batches_locked(mut st, entry)
+                }
+            }
+        }
+    }
+}
+
+/// Closes all pub/sub subscriptions belonging to `shard_key` (during shard handoff / shutdown)
+/// and sends terminal `Reply.WithExit(Interrupt)` + `Exit(void)` frames so clients reconnect.
+pub fn pubsub_close_shard(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    shard_key: str,
+) -> u64 needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        let .Some(keys) = st.by_shard.remove(shard_key) else {
+            return 0u64
+        }
+        let closed = 0u64
+        for k in keys.view_of() {
+            if st.subs.remove(k) is .Some(entry) {
+                closed = closed + 1u64
+                let reply_id = alloc_reply_id_locked(mut st, now_ms)
+                let (chunk_wire, exit_wire) = encode_sub_interrupt_frames(
+                    entry.key.rpc_id.clone(),
+                    entry.request_id,
+                    reply_id,
+                )
+                let target_conn = entry.key.conn_id
+                release_entry_batches_locked(mut st, entry)
+                if st.out is .Some(ref_out) {
+                    let _ = ref_out.try_send(OutboundFrame {
+                        conn_id: target_conn,
+                        data: move chunk_wire,
+                    })
+                    let _ = ref_out.try_send(OutboundFrame {
+                        conn_id: target_conn,
+                        data: move exit_wire,
+                    })
+                }
+            }
+        }
+        if closed > 0u64 {
+            if st.waker is .Some(w) {
+                w.wake()
+            }
+        }
+        closed
+    }
+}
+
+/// Closes ALL pub/sub subscriptions during runner shutdown.
+pub fn pubsub_close_all(hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>) {
+    std.sync.Shared.with_mutex(hub) { mut st =>
+        let _ = std.mem.take(mut st.subs)
+        let _ = std.mem.take(mut st.by_topic)
+        let _ = std.mem.take(mut st.by_conn)
+        let _ = std.mem.take(mut st.by_shard)
+        let _ = std.mem.take(mut st.payload_table)
+    }
+}
+
+pub fn pubsub_total_subscribers(hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>) -> u64 {
+    std.sync.Shared.with_mutex(hub) { st => st.subs.len() }
+}
+
+pub fn pubsub_pending_payload_count(hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>) -> u64 {
+    std.sync.Shared.with_mutex(hub) { st => st.payload_table.len() }
+}
+
+pub fn pubsub_topic_subscribers(
+    hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+    topic: str,
+) -> u64 {
+    std.sync.Shared.with_mutex(hub) { st =>
+        let .Some(keys) = st.by_topic.get_view(topic) else {
+            return 0u64
+        }
+        let count = 0u64
+        for k in keys.view_of() {
+            if st.subs.contains(k) {
+                count = count + 1u64
+            }
+        }
+        count
+    }
+}
+
+// ============================================================================
+// Shareable PubSub Service (for entity handlers to broadcast to subscribers)
+// ============================================================================
+
+/// Service allowing entity handlers (`EntityDispatch`) to publish updates to all
+/// non-blocking reactor stream subscribers on a topic.
+pub shareable service PubSub default PubSub.Null {
+    fn publish(topic: str, element_bodies: Vec<Vec<u8>>, inline_elements: bool) -> u64;
+    fn subscriber_count(topic: str) -> u64;
+    fn total_subscribers() -> u64;
+}
+
+pub layer PubSub.Null: PubSub {
+    fn publish(_topic: str, _element_bodies: Vec<Vec<u8>>, _inline_elements: bool) -> u64 { 0u64 }
+    fn subscriber_count(_topic: str) -> u64 { 0u64 }
+    fn total_subscribers() -> u64 { 0u64 }
+}
+
+/// Live `PubSub` layer backed by a `RunnerServer`'s shared `PubSubHub`.
+pub layer LivePubSub(
+    move hub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+): PubSub needs { std.sys.Clock } {
+    defer pubsub_hub_release(move hub)
+    fn publish(topic: str, element_bodies: Vec<Vec<u8>>, inline_elements: bool) -> u64 {
+        pubsub_publish(hub, topic, element_bodies, inline_elements)
+    }
+    fn subscriber_count(topic: str) -> u64 {
+        pubsub_topic_subscribers(hub, topic)
+    }
+    fn total_subscribers() -> u64 {
+        pubsub_total_subscribers(hub)
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "PubSubHub fans out to 200 subscribers with shared payload refcounting, Ack backpressure, and clean Interrupt/handoff" {
+    provide { std.sys.Clock.Live, std.sys.Poll.Live } {
+        let hub = pubsub_hub_new()
+        defer pubsub_hub_release(move hub)
+
+        let out_ch = std.sync.Channel.new<OutboundFrame>(4096u64)
+        defer std.sync.Channel.release(move out_ch)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = poller.waker(std.sys.Token { raw: 1u64 })?
+        pubsub_attach_reactor(hub, out_ch.sink(), move waker)
+
+        // Subscribe 200 FIFO viewers to topic "unit:icu-1" on shard "blood:5" (0 threads held!)
+        for i in 0u64..200u64 {
+            let ok = pubsub_subscribe(
+                hub,
+                1u64,
+                .Num(i.to_i64() + 1i64),
+                10_000i64 + i.to_i64(),
+                "blood:5",
+                "unit:icu-1",
+                [[0x6fu8, 0x6bu8]],
+                false,
+                false,
+            )
+            assert ok
+        }
+        assert pubsub_total_subscribers(hub) == 200u64
+        assert pubsub_topic_subscribers(hub, "unit:icu-1") == 200u64
+
+        // Drain the 200 initial snapshot frames
+        let init_frames = 0u64
+        while out_ch.try_recv().is_ok() {
+            init_frames = init_frames + 1u64
+        }
+        assert init_frames == 200u64
+
+        // Publish delta while all 200 are awaiting Ack -> stored ONCE in payload_table (refs=200)!
+        let notified = pubsub_publish(hub, "unit:icu-1", [[0x64u8, 0x31u8]], false)
+        assert notified == 200u64
+        assert pubsub_pending_payload_count(hub) == 1u64
+        assert out_ch.try_recv().is_err()
+
+        // Ack viewer 1 -> immediately returns queued delta frame!
+        let (handled1, next1) = pubsub_on_ack(hub, 1u64, .Num(1i64))
+        assert handled1
+        assert next1.is_some()
+        // Second Ack drains queue and clears awaiting_ack -> returns None
+        let (handled2, next2) = pubsub_on_ack(hub, 1u64, .Num(1i64))
+        assert handled2
+        assert next2.is_none()
+
+        // Publish again -> viewer 1 receives immediately via out_ch; remaining 199 share batch 2!
+        let _ = pubsub_publish(hub, "unit:icu-1", [[0x64u8, 0x32u8]], false)
+        assert out_ch.try_recv().is_ok()
+        assert pubsub_pending_payload_count(hub) == 2u64
+
+        // Interrupt viewer 2 -> removed and decrements its refs cleanly
+        let int_frames = pubsub_on_interrupt(hub, 1u64, .Num(2i64))
+        assert int_frames.is_some()
+        assert pubsub_total_subscribers(hub) == 199u64
+
+        // Shard handoff closes remaining 199 subscribers and frees ALL payload_table entries!
+        let closed = pubsub_close_shard(hub, "blood:5")
+        assert closed == 199u64
+        assert pubsub_total_subscribers(hub) == 0u64
+        assert pubsub_pending_payload_count(hub) == 0u64
+
+        pubsub_detach_reactor(hub)
+    }
+}
+
+test "PubSubHub latest_only conflates rapid projection bursts to 1 shared buffer" {
+    provide { std.sys.Clock.Live, std.sys.Poll.Live } {
+        let hub = pubsub_hub_new()
+        defer pubsub_hub_release(move hub)
+
+        let out_ch = std.sync.Channel.new<OutboundFrame>(4096u64)
+        defer std.sync.Channel.release(move out_ch)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = poller.waker(std.sys.Token { raw: 1u64 })?
+        pubsub_attach_reactor(hub, out_ch.sink(), move waker)
+
+        for i in 0u64..50u64 {
+            let ok = pubsub_subscribe(
+                hub,
+                1u64,
+                .Num(i.to_i64() + 1i64),
+                20_000i64 + i.to_i64(),
+                "blood:9",
+                "topic:projection-42",
+                [[0x73u8, 0x30u8]],
+                false,
+                true,
+            )
+            assert ok
+        }
+        while out_ch.try_recv().is_ok() {}
+
+        // Publish 100 rapid full-state snapshots while all 50 viewers are still awaiting Ack!
+        // Superseded payloads must be evicted immediately: payload_table stays at size 1!
+        for n in 1u64..101u64 {
+            let _ = pubsub_publish(hub, "topic:projection-42", [std.bytes.of_str("frame-$n")], false)
+            assert pubsub_pending_payload_count(hub) == 1u64
+        }
+
+        // Ack all 50 viewers -> each gets ONLY the latest frame, then payload_table drops to 0!
+        for i in 0u64..50u64 {
+            let (h, frame_opt) = pubsub_on_ack(hub, 1u64, .Num(i.to_i64() + 1i64))
+            assert h
+            assert frame_opt.is_some()
+        }
+        assert pubsub_pending_payload_count(hub) == 0u64
+
+        // Next Ack finds empty queue (conflated all 99 intermediate frames!)
+        let (h2, f2) = pubsub_on_ack(hub, 1u64, .Num(1i64))
+        assert h2
+        assert f2.is_none()
+
+        let closed = pubsub_close_shard(hub, "blood:9")
+        assert closed == 50u64
+        assert pubsub_pending_payload_count(hub) == 0u64
+
+        pubsub_detach_reactor(hub)
+    }
+}

@@ -1,0 +1,13 @@
+namespace blood_cluster
+
+/// Wire-compatible Blood implementation of Effect Cluster 4.2.1 (`SchemaBinary` TCP + PostgreSQL).
+/// Joins live TypeScript Effect Clusters with zero TypeScript configuration changes.
+pub const VERSION: str = "0.1.0"
+
+/// Effect Cluster protocol compatibility target.
+pub const EFFECT_CLUSTER_COMPAT: str = "4.2.1"
+
+test "package metadata is defined" {
+    assert VERSION == "0.1.0"
+    assert EFFECT_CLUSTER_COMPAT == "4.2.1"
+}

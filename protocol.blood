@@ -1,0 +1,1010 @@
+namespace blood_cluster
+
+// ============================================================================
+// Core Effect Cluster Domain Models & Exact Wire Codecs
+// ============================================================================
+
+/// Shard identifier (`group:id`), matching `effect/cluster/ShardId`.
+@derive(Eq, Hash, Show)
+pub struct ShardId {
+    pub group: str,
+    pub id: i32,
+}
+
+pub fn ShardId.to_key(s: ShardId) -> str {
+    let id_i64 = s.id.to_i64()
+    "${s.group}:$id_i64"
+}
+
+pub fn ShardId.from_key(raw: str) -> ShardId fails { BinaryError } {
+    // Find last ':' in raw.
+    let n = raw.len()
+    let found = false
+    let colon: u64 = 0u64
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if raw.byte(i) == 58u8 {
+            colon = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail .InvalidValue { expected: "group:id ShardId" }
+    }
+    let group_view: view str = raw[0u64..colon]
+    let id_view: view str = raw[(colon + 1u64)..n]
+    let id_val = try { std.num.parse_i32(id_view)? } catch {
+        std.Malformed { .. } => fail .InvalidValue { expected: "numeric shard id" }
+        std.Overflow { .. } => fail .InvalidValue { expected: "i32 shard id" }
+    }
+    ShardId { group: group_view.to_owned(), id: id_val }
+}
+
+/// Network address of a cluster runner (`host:port`), matching `effect/cluster/RunnerAddress`.
+@derive(Eq, Hash, Show)
+pub struct RunnerAddress {
+    pub host: str,
+    pub port: i32,
+}
+
+pub fn RunnerAddress.to_key(a: RunnerAddress) -> str {
+    let p = a.port.to_i64()
+    "${a.host}:$p"
+}
+
+/// Cluster runner metadata stored as JSON in `cluster_runners.runner`.
+@derive(Eq, Show)
+pub struct Runner {
+    pub address: RunnerAddress,
+    pub groups: Vec<str>,
+    pub weight: f64,
+}
+
+/// Encodes `Runner` as exact JSON compatible with TS `Runner.encodeSync`.
+pub fn Runner.to_json(r: Runner) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"address\":{\"host\":")
+    b.push_str(std.json.encode(r.address.host))
+    b.push_str(",\"port\":")
+    b.push_i64(r.address.port.to_i64())
+    b.push_str("},\"groups\":[")
+    for i in 0u64..r.groups.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_str(std.json.encode(r.groups[i]))
+    }
+    b.push_str("],\"weight\":")
+    // Emit integer weight cleanly (e.g. `1`) or float via std.json.encode.
+    let w_int = r.weight.to_i64()
+    if w_int.to_f64() == r.weight {
+        b.push_i64(w_int)
+    } else {
+        b.push_str(std.json.encode(r.weight))
+    }
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+@derive(std.Json)
+priv struct RunnerAddressJson {
+    host: str,
+    port: i32,
+}
+
+@derive(std.Json)
+priv struct RunnerJson {
+    address: RunnerAddressJson,
+    groups: Vec<str>,
+    weight: f64,
+}
+
+/// Decodes `Runner` from the JSON stored in `cluster_runners.runner`.
+pub fn Runner.from_json(raw: str) -> Runner fails { BinaryError } {
+    let parsed = try { std.json.decode<RunnerJson>(raw)? } catch {
+        std.json.Bad { .. } => fail .InvalidValue { expected: "Runner JSON" }
+    }
+    Runner {
+        address: RunnerAddress {
+            host: parsed.address.host,
+            port: parsed.address.port,
+        },
+        groups: parsed.groups,
+        weight: parsed.weight,
+    }
+}
+
+/// Unique address of a cluster entity (`shardId`, `entityType`, `entityId`).
+@derive(Eq, Hash, Show)
+pub struct EntityAddress {
+    pub shard_id: ShardId,
+    pub entity_type: str,
+    pub entity_id: str,
+}
+
+/// Decoded `Envelope.PartialRequest` (payload remains raw `SchemaBinary` bytes).
+@derive(Eq, Show)
+pub struct PartialRequest {
+    pub request_id: i64,
+    pub address: EntityAddress,
+    pub tag: str,
+    pub payload: Vec<u8>,
+    pub headers: Vec<RpcHeader>,
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+    pub sampled: Option<bool>,
+}
+
+/// Decoded `Envelope.Partial` (`Request | AckChunk | Interrupt`).
+@derive(Eq, Show)
+pub enum Envelope {
+    Request(PartialRequest),
+    AckChunk {
+        id: i64,
+        address: EntityAddress,
+        request_id: i64,
+        reply_id: i64,
+    },
+    Interrupt {
+        id: i64,
+        address: EntityAddress,
+        request_id: i64,
+    },
+}
+
+/// Decoded `Runners.Rpcs` request payload.
+@derive(Eq, Show)
+pub enum RunnerRpcRequest {
+    Ping,
+    Notify { envelope: Envelope, persisted: bool },
+    Effect { request: PartialRequest, persisted: bool },
+    Stream { request: PartialRequest, persisted: bool },
+    Envelope { envelope: Envelope, persisted: bool },
+}
+
+/// Cluster routing / mailbox error returned on the wire from `Runners.Rpcs`.
+@derive(Eq, Show)
+pub enum ClusterError {
+    EntityNotAssignedToRunner { address: EntityAddress },
+    MailboxFull { address: EntityAddress },
+    AlreadyProcessingMessage { envelope_id: str, address: EntityAddress },
+}
+
+// ============================================================================
+// Exact FNV-1a Field IDs and Sentinel Tags (matching Effect 4.1.2 / 4.2.1)
+// ============================================================================
+
+pub const FID_TAG_FIELD: u32 = 0x7289_ae0eu32       // _tag
+pub const FID_SPAN_ID: u32 = 0x22e3_f734u32         // spanId
+pub const FID_ADDRESS: u32 = 0x2c6a_2953u32         // address
+pub const FID_PAYLOAD: u32 = 0x330f_77a5u32         // payload
+pub const FID_VALUES: u32 = 0x3447_4c3bu32          // values
+pub const FID_REQUEST_ID: u32 = 0x3675_ee9fu32      // requestId
+pub const FID_ID: u32 = 0x3738_6ae0u32              // id
+pub const FID_SEQUENCE: u32 = 0x3c43_ef68u32        // sequence
+pub const FID_REQUEST: u32 = 0x3eaa_09b2u32         // request
+pub const FID_SAMPLED: u32 = 0x4b26_d8f9u32         // sampled
+pub const FID_ENVELOPE_ID: u32 = 0x52b0_7350u32     // envelopeId
+pub const FID_PERSISTED: u32 = 0x5387_abc2u32       // persisted
+pub const FID_GROUP: u32 = 0x5fb9_1e8cu32           // group
+pub const FID_ENTITY_TYPE: u32 = 0x69c9_c5bau32     // entityType
+pub const FID_ENTITY_ID: u32 = 0x8169_3677u32       // entityId
+pub const FID_TAG: u32 = 0x95f7_2993u32             // tag
+pub const FID_TRACE_ID: u32 = 0x9e33_9dd3u32        // traceId
+pub const FID_SHARD_ID: u32 = 0xb2ad_1a66u32        // shardId
+pub const FID_REPLY_ID: u32 = 0xcae0_d7cau32        // replyId
+pub const FID_EXIT: u32 = 0xcded_1a85u32            // exit
+pub const FID_HEADERS: u32 = 0xd665_d9e9u32         // headers
+pub const FID_ENVELOPE: u32 = 0xfa10_a755u32        // envelope
+
+pub const TAG_REQUEST: u32 = 0xcb86_aa06u32
+pub const TAG_ACK_CHUNK: u32 = 0xdf27_6e70u32
+pub const TAG_INTERRUPT: u32 = 0xda36_384au32
+pub const TAG_WITH_EXIT: u32 = 0xce2f_61a2u32
+pub const TAG_CHUNK: u32 = 0x82e7_0ae0u32
+pub const TAG_ENTITY_NOT_ASSIGNED: u32 = 0x04e9_188au32
+pub const TAG_MAILBOX_FULL: u32 = 0xe19d_728eu32
+pub const TAG_ALREADY_PROCESSING: u32 = 0x03f3_9548u32
+
+// ============================================================================
+// Struct Encoders / Decoders (Default Mode `0x20`)
+// ============================================================================
+
+pub fn write_shard_id(mut w: BinaryWriter, s: ShardId) {
+    // Field order: id (0x37386ae0) < group (0x5fb91e8c)
+    w.field_int(FID_ID, s.id.to_i64())
+    w.field_str(FID_GROUP, s.group)
+}
+
+pub fn read_shard_id(mut r: BinaryReader, src: [u8]) -> ShardId fails { BinaryError } {
+    let group: Option<str> = .None
+    let id: Option<i32> = .None
+    while r.pos < r.end {
+        let tag = r.uvarint(src)?
+        let fid = (tag / FIELD_WIRE_FACTOR).to_u32()
+        let kind = tag % FIELD_WIRE_FACTOR
+        if fid == FID_ID && kind == FIELD_WIRE_VARINT {
+            id = .Some(r.sign_magnitude_i64(src)?.to_i32())
+        } else if fid == FID_GROUP && kind == FIELD_WIRE_SIZED {
+            group = .Some(r.read_sized_str(src)?)
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    let .Some(g) = group else { fail .MissingField { name: "group" } }
+    let .Some(i) = id else { fail .MissingField { name: "id" } }
+    ShardId { group: g, id: i }
+}
+
+pub fn write_entity_address(mut w: BinaryWriter, a: EntityAddress) {
+    // Field order: entityType (0x69c9c5ba) < entityId (0x81693677) < shardId (0xb2ad1a66)
+    w.field_str(FID_ENTITY_TYPE, a.entity_type)
+    w.field_str(FID_ENTITY_ID, a.entity_id)
+    let sm = w.begin_field_sized(FID_SHARD_ID)
+    write_shard_id(mut w, a.shard_id)
+    w.end_sized(sm)
+}
+
+pub fn read_entity_address(mut r: BinaryReader, src: [u8]) -> EntityAddress fails { BinaryError } {
+    let shard_id: Option<ShardId> = .None
+    let entity_type: Option<str> = .None
+    let entity_id: Option<str> = .None
+    while r.pos < r.end {
+        let tag = r.uvarint(src)?
+        let fid = (tag / FIELD_WIRE_FACTOR).to_u32()
+        let kind = tag % FIELD_WIRE_FACTOR
+        if fid == FID_SHARD_ID && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            shard_id = .Some(read_shard_id(mut r, src)?)
+            r.exit(saved)
+        } else if fid == FID_ENTITY_TYPE && kind == FIELD_WIRE_SIZED {
+            entity_type = .Some(r.read_sized_str(src)?)
+        } else if fid == FID_ENTITY_ID && kind == FIELD_WIRE_SIZED {
+            entity_id = .Some(r.read_sized_str(src)?)
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    let .Some(s) = shard_id else { fail .MissingField { name: "shardId" } }
+    let .Some(et) = entity_type else { fail .MissingField { name: "entityType" } }
+    let .Some(ei) = entity_id else { fail .MissingField { name: "entityId" } }
+    EntityAddress { shard_id: s, entity_type: et, entity_id: ei }
+}
+
+priv fn write_headers_record(mut w: BinaryWriter, headers: Vec<RpcHeader>) {
+    if headers.len() == 0u64 {
+        return
+    }
+    // Sort keys by raw UTF-8 bytes to match Effect SchemaBinary extraPairs.
+    let sorted: Vec<RpcHeader> = []
+    for h in headers {
+        sorted.push(RpcHeader { key: h.key.clone(), value: h.value.clone() })
+    }
+    sorted.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    w.uvarint(0u64)
+    let em = w.begin_sized()
+    for h in sorted {
+        w.uvarint(h.key.len() * FIELD_WIRE_FACTOR + FIELD_WIRE_SIZED)
+        w.utf8(h.key)
+        w.sized_str(h.value)
+    }
+    w.end_sized(em)
+}
+
+priv fn read_headers_record(mut r: BinaryReader, src: [u8]) -> Vec<RpcHeader> fails { BinaryError } {
+    let out: Vec<RpcHeader> = []
+    while r.pos < r.end {
+        let tag = r.uvarint(src)?
+        if tag == 0u64 {
+            let elen = r.uvarint(src)?
+            let esaved = r.enter(elen)?
+            while r.pos < r.end {
+                let code = r.uvarint(src)?
+                let key_len = code / FIELD_WIRE_FACTOR
+                let kind = code % FIELD_WIRE_FACTOR
+                let key = r.read_utf8(src, key_len)?
+                if kind == FIELD_WIRE_SIZED {
+                    let val = r.read_sized_str(src)?
+                    out.push(RpcHeader { key, value: val })
+                } else {
+                    r.skip_field_payload(src, kind)?
+                }
+            }
+            r.exit(esaved)
+        } else {
+            r.skip_field_payload(src, tag % FIELD_WIRE_FACTOR)?
+        }
+    }
+    out
+}
+
+/// Writes `PartialRequest` fields in exact ascending `fnv32` order.
+/// Set `include_tag = true` for standalone `PartialRequest` (e.g. `Effect`/`Stream`),
+/// and `false` when nested as a union variant (e.g. `Notify.envelope`).
+pub fn write_partial_request(mut w: BinaryWriter, req: PartialRequest, include_tag: bool) {
+    // 1. spanId (0x22e3f734, optional Union[String, Undefined])
+    if req.span_id is .Some(sid) {
+        let m = w.begin_field_sized(FID_SPAN_ID)
+        w.byte(K_STRING)
+        w.utf8(sid)
+        w.end_sized(m)
+    }
+    // 2. address (0x2c6a2953)
+    let am = w.begin_field_sized(FID_ADDRESS)
+    write_entity_address(mut w, req.address)
+    w.end_sized(am)
+    // 3. payload (0x330f77a5, OpaqueHole = bytes)
+    w.field_bytes(FID_PAYLOAD, req.payload)
+    // 4. requestId (0x3675ee9f, Snowflake = zigzag bigint)
+    w.field_bigint(FID_REQUEST_ID, req.request_id)
+    // 5. sampled (0x4b26d8f9, optional Union[Bool, Undefined])
+    if req.sampled is .Some(b) {
+        let m = w.begin_field_sized(FID_SAMPLED)
+        w.byte(K_BOOL)
+        w.byte(if b { 1u8 } else { 0u8 })
+        w.end_sized(m)
+    }
+    // 6. _tag (0x7289ae0e, omitted in union variants)
+    if include_tag {
+        w.field_str(FID_TAG_FIELD, "Request")
+    }
+    // 7. tag (0x95f72993)
+    w.field_str(FID_TAG, req.tag)
+    // 8. traceId (0x9e339dd3, optional Union[String, Undefined])
+    if req.trace_id is .Some(tid) {
+        let m = w.begin_field_sized(FID_TRACE_ID)
+        w.byte(K_STRING)
+        w.utf8(tid)
+        w.end_sized(m)
+    }
+    // 9. headers (0xd665d9e9, Schema.Headers = Record<string, string>)
+    let hm = w.begin_field_sized(FID_HEADERS)
+    write_headers_record(mut w, req.headers)
+    w.end_sized(hm)
+}
+
+pub fn read_partial_request(mut r: BinaryReader, src: [u8]) -> PartialRequest fails { BinaryError } {
+    let request_id: Option<i64> = .None
+    let address: Option<EntityAddress> = .None
+    let tag_val: Option<str> = .None
+    let payload: Option<Vec<u8>> = .None
+    let headers: Vec<RpcHeader> = []
+    let trace_id: Option<str> = .None
+    let span_id: Option<str> = .None
+    let sampled: Option<bool> = .None
+
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % FIELD_WIRE_FACTOR
+        if fid == FID_REQUEST_ID && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            request_id = .Some(r.zigzag_i64(src)?)
+            r.ensure_done()?
+            r.exit(saved)
+        } else if fid == FID_ADDRESS && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            address = .Some(read_entity_address(mut r, src)?)
+            r.exit(saved)
+        } else if fid == FID_TAG && kind == FIELD_WIRE_SIZED {
+            tag_val = .Some(r.read_sized_str(src)?)
+        } else if fid == FID_PAYLOAD && kind == FIELD_WIRE_SIZED {
+            payload = .Some(r.read_sized_bytes(src)?)
+        } else if fid == FID_HEADERS && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            headers = read_headers_record(mut r, src)?
+            r.exit(saved)
+        } else if fid == FID_TRACE_ID && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            let uk = r.byte(src)?
+            if uk == K_STRING {
+                trace_id = .Some(r.read_utf8(src, r.remaining())?)
+            }
+            r.exit(saved)
+        } else if fid == FID_SPAN_ID && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            let uk = r.byte(src)?
+            if uk == K_STRING {
+                span_id = .Some(r.read_utf8(src, r.remaining())?)
+            }
+            r.exit(saved)
+        } else if fid == FID_SAMPLED && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            let uk = r.byte(src)?
+            if uk == K_BOOL {
+                let b = r.byte(src)?
+                sampled = .Some(b == 1u8)
+            }
+            r.exit(saved)
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    let .Some(rid) = request_id else { fail .MissingField { name: "requestId" } }
+    let .Some(addr) = address else { fail .MissingField { name: "address" } }
+    let .Some(t) = tag_val else { fail .MissingField { name: "tag" } }
+    let .Some(p) = payload else { fail .MissingField { name: "payload" } }
+    PartialRequest {
+        request_id: rid,
+        address: addr,
+        tag: t,
+        payload: p,
+        headers,
+        trace_id,
+        span_id,
+        sampled,
+    }
+}
+
+pub fn write_envelope_union(mut w: BinaryWriter, env: Envelope) {
+    match env {
+        .Request(req) => {
+            w.variant_prefix(TAG_REQUEST)
+            write_partial_request(mut w, req, false)
+        }
+        .AckChunk { id, address, request_id, reply_id } => {
+            w.variant_prefix(TAG_ACK_CHUNK)
+            // Field order: address (0x2c6a2953) < requestId (0x3675ee9f) < id (0x37386ae0) < replyId (0xcae0d7ca)
+            let am = w.begin_field_sized(FID_ADDRESS)
+            write_entity_address(mut w, address)
+            w.end_sized(am)
+            w.field_bigint(FID_REQUEST_ID, request_id)
+            w.field_bigint(FID_ID, id)
+            w.field_bigint(FID_REPLY_ID, reply_id)
+        }
+        .Interrupt { id, address, request_id } => {
+            w.variant_prefix(TAG_INTERRUPT)
+            // Field order: address (0x2c6a2953) < requestId (0x3675ee9f) < id (0x37386ae0)
+            let am = w.begin_field_sized(FID_ADDRESS)
+            write_entity_address(mut w, address)
+            w.end_sized(am)
+            w.field_bigint(FID_REQUEST_ID, request_id)
+            w.field_bigint(FID_ID, id)
+        }
+    }
+}
+
+pub fn read_envelope_union(mut r: BinaryReader, src: [u8]) -> Envelope fails { BinaryError } {
+    let k = r.byte(src)?
+    if k != K_VARIANT {
+        fail .InvalidTag { tag: k.to_u64() }
+    }
+    let vtag = r.u32_le(src)?
+    if vtag == TAG_REQUEST {
+        return .Request(read_partial_request(mut r, src)?)
+    }
+    let id: Option<i64> = .None
+    let address: Option<EntityAddress> = .None
+    let request_id: Option<i64> = .None
+    let reply_id: Option<i64> = .None
+    while r.pos < r.end {
+        let ftag = r.uvarint(src)?
+        let fid = (ftag / FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % FIELD_WIRE_FACTOR
+        if fid == FID_ADDRESS && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            address = .Some(read_entity_address(mut r, src)?)
+            r.exit(saved)
+        } else if fid == FID_REQUEST_ID && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            request_id = .Some(r.zigzag_i64(src)?)
+            r.ensure_done()?
+            r.exit(saved)
+        } else if fid == FID_ID && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            id = .Some(r.zigzag_i64(src)?)
+            r.ensure_done()?
+            r.exit(saved)
+        } else if fid == FID_REPLY_ID && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(src)?
+            let saved = r.enter(len)?
+            reply_id = .Some(r.zigzag_i64(src)?)
+            r.ensure_done()?
+            r.exit(saved)
+        } else {
+            r.skip_field_payload(src, kind)?
+        }
+    }
+    let .Some(i) = id else { fail .MissingField { name: "id" } }
+    let .Some(a) = address else { fail .MissingField { name: "address" } }
+    let .Some(rid) = request_id else { fail .MissingField { name: "requestId" } }
+    if vtag == TAG_ACK_CHUNK {
+        let .Some(rep) = reply_id else { fail .MissingField { name: "replyId" } }
+        .AckChunk { id: i, address: a, request_id: rid, reply_id: rep }
+    } else if vtag == TAG_INTERRUPT {
+        .Interrupt { id: i, address: a, request_id: rid }
+    } else {
+        fail .InvalidTag { tag: vtag.to_u64() }
+    }
+}
+
+// ============================================================================
+// Runners.Rpcs Request Payloads & Response Encoders / Decoders
+// ============================================================================
+
+/// Decodes the inner `payload` bytes of a `Runners.Rpcs` `RpcMessage.Request`.
+pub fn decode_runner_rpc_request(tag: str, payload: [u8]) -> RunnerRpcRequest fails { BinaryError } {
+    let r = BinaryReader.new(payload)
+    let saved = r.enter_default_frame(payload)?
+    if tag == "Ping" {
+        r.ensure_done()?
+        r.exit(saved)
+        return .Ping
+    }
+    let persisted = false
+    let req: Option<PartialRequest> = .None
+    let env: Option<Envelope> = .None
+    while r.pos < r.end {
+        let ftag = r.uvarint(payload)?
+        let fid = (ftag / FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % FIELD_WIRE_FACTOR
+        if fid == FID_PERSISTED {
+            if kind == FIELD_WIRE_TRUE {
+                persisted = true
+            } else if kind == FIELD_WIRE_FALSE {
+                persisted = false
+            } else {
+                fail .InvalidValue { expected: "bool persisted" }
+            }
+        } else if fid == FID_REQUEST && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(payload)?
+            let esaved = r.enter(len)?
+            req = .Some(read_partial_request(mut r, payload)?)
+            r.exit(esaved)
+        } else if fid == FID_ENVELOPE && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(payload)?
+            let esaved = r.enter(len)?
+            env = .Some(read_envelope_union(mut r, payload)?)
+            r.exit(esaved)
+        } else {
+            r.skip_field_payload(payload, kind)?
+        }
+    }
+    r.exit(saved)
+
+    if tag == "Effect" {
+        let .Some(rq) = req else { fail .MissingField { name: "request" } }
+        .Effect { request: rq, persisted }
+    } else if tag == "Stream" {
+        let .Some(rq) = req else { fail .MissingField { name: "request" } }
+        .Stream { request: rq, persisted }
+    } else if tag == "Notify" {
+        let .Some(ev) = env else { fail .MissingField { name: "envelope" } }
+        .Notify { envelope: ev, persisted }
+    } else if tag == "Envelope" {
+        let .Some(ev) = env else { fail .MissingField { name: "envelope" } }
+        .Envelope { envelope: ev, persisted }
+    } else {
+        fail .InvalidValue { expected: "known Runners.Rpcs tag" }
+    }
+}
+
+/// Encodes a `Runners.Rpcs` request payload (`Ping`, `Effect`, `Stream`, `Notify`, `Envelope`).
+pub fn encode_runner_rpc_payload(req: RunnerRpcRequest) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(256u64)
+    let fmark = w.begin_default_frame()
+    match req {
+        .Ping => ()
+        .Effect { request, persisted } | .Stream { request, persisted } => {
+            // Field order: request (0x3eaa09b2) < persisted (0x5387abc2)
+            let rm = w.begin_field_sized(FID_REQUEST)
+            write_partial_request(mut w, request, true)
+            w.end_sized(rm)
+            w.field_bool(FID_PERSISTED, persisted)
+        }
+        .Notify { envelope, persisted } | .Envelope { envelope, persisted } => {
+            // Field order: persisted (0x5387abc2) < envelope (0xfa10a755)
+            w.field_bool(FID_PERSISTED, persisted)
+            let em = w.begin_field_sized(FID_ENVELOPE)
+            write_envelope_union(mut w, envelope)
+            w.end_sized(em)
+        }
+    }
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes an entity `Reply.WithExit` frame where the exit is `Exit.Success(value_raw_body)`.
+/// `value_raw_body` is the inner SchemaBinary body (NOT framed with `0x20`) of the RPC success schema.
+pub fn encode_reply_with_exit_success(request_id: i64, reply_id: i64, value_raw_body: [u8]) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(64u64 + value_raw_body.len())
+    let fmark = w.begin_default_frame()
+    w.variant_prefix(TAG_WITH_EXIT)
+    // Field order: requestId (0x3675ee9f) < id (0x37386ae0) < exit (0xcded1a85)
+    w.field_bigint(FID_REQUEST_ID, request_id)
+    w.field_bigint(FID_ID, reply_id)
+    let em = w.begin_field_sized(FID_EXIT)
+    w.byte(0u8) // Exit.Success
+    w.bytes(value_raw_body)
+    w.end_sized(em)
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes an entity `Reply.WithExit` frame where the exit is `Exit.Fail(error_raw_body)`.
+pub fn encode_reply_with_exit_fail(request_id: i64, reply_id: i64, error_raw_body: [u8]) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(64u64 + error_raw_body.len())
+    let fmark = w.begin_default_frame()
+    w.variant_prefix(TAG_WITH_EXIT)
+    w.field_bigint(FID_REQUEST_ID, request_id)
+    w.field_bigint(FID_ID, reply_id)
+    let em = w.begin_field_sized(FID_EXIT)
+    w.byte(1u8) // Exit.Failure
+    w.uvarint(1u64) // 1 Cause reason
+    let rm = w.begin_sized()
+    w.byte(0u8) // Cause.Fail
+    w.bytes(error_raw_body)
+    w.end_sized(rm)
+    w.end_sized(em)
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes an entity `Reply.WithExit` frame where the exit is `Exit.Die(defect_json)`.
+pub fn encode_reply_with_exit_die(request_id: i64, reply_id: i64, message: str) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(64u64 + message.len())
+    let fmark = w.begin_default_frame()
+    w.variant_prefix(TAG_WITH_EXIT)
+    w.field_bigint(FID_REQUEST_ID, request_id)
+    w.field_bigint(FID_ID, reply_id)
+    let em = w.begin_field_sized(FID_EXIT)
+    w.byte(1u8) // Exit.Failure
+    w.uvarint(1u64) // 1 Cause reason
+    let rm = w.begin_sized()
+    w.byte(1u8) // Cause.Die
+    // Schema.Defect() encodes as JSON string in SchemaBinary `json` leaf.
+    w.utf8(std.json.encode(message))
+    w.end_sized(rm)
+    w.end_sized(em)
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes an entity `Reply.WithExit` frame where the exit is `Exit.Interrupt`.
+pub fn encode_reply_with_exit_interrupt(request_id: i64, reply_id: i64) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(48u64)
+    let fmark = w.begin_default_frame()
+    w.variant_prefix(TAG_WITH_EXIT)
+    w.field_bigint(FID_REQUEST_ID, request_id)
+    w.field_bigint(FID_ID, reply_id)
+    let em = w.begin_field_sized(FID_EXIT)
+    w.byte(1u8) // Exit.Failure
+    w.uvarint(1u64) // 1 Cause reason
+    let rm = w.begin_sized()
+    w.byte(2u8) // Cause.Interrupt (no fiberId)
+    w.end_sized(rm)
+    w.end_sized(em)
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Pre-encodes a streaming `Reply.Chunk`'s `values` array (`uvarint(len)` + elements)
+/// once so `PubSubHub` can share the exact encoded payload across hundreds of subscribers.
+pub fn encode_chunk_values(
+    element_bodies: Vec<Vec<u8>>,
+    inline_elements: bool,
+) -> Vec<u8> {
+    let total = 16u64
+    for elem in element_bodies.view_of() {
+        total = total + elem.len() + 8u64
+    }
+    let w = BinaryWriter.with_capacity(total)
+    w.uvarint(element_bodies.len())
+    for elem in element_bodies {
+        if inline_elements {
+            w.bytes(elem)
+        } else {
+            w.sized_bytes(elem)
+        }
+    }
+    w.into_vec()
+}
+
+/// Encodes a streaming `Reply.Chunk` frame using already-encoded `values_bytes`
+/// (from `encode_chunk_values`), allocating once at exact size.
+pub fn encode_reply_chunk_raw_values(
+    request_id: i64,
+    reply_id: i64,
+    sequence: i32,
+    values_bytes: [u8],
+) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(64u64 + values_bytes.len())
+    let fmark = w.begin_default_frame()
+    w.variant_prefix(TAG_CHUNK)
+    // Field order: values (0x34474c3b) < requestId (0x3675ee9f) < id (0x37386ae0) < sequence (0x3c43ef68)
+    w.field_bytes(FID_VALUES, values_bytes)
+    w.field_bigint(FID_REQUEST_ID, request_id)
+    w.field_bigint(FID_ID, reply_id)
+    w.field_int(FID_SEQUENCE, sequence.to_i64())
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes a streaming `Reply.Chunk` frame (inside `Reply.Reply` union) whose `values`
+/// are pre-encoded chunk elements (`element_bodies`), each length-prefixed unless `inline_elements`.
+pub fn encode_reply_chunk(
+    request_id: i64,
+    reply_id: i64,
+    sequence: i32,
+    element_bodies: Vec<Vec<u8>>,
+    inline_elements: bool,
+) -> Vec<u8> {
+    let values_bytes = encode_chunk_values(element_bodies, inline_elements)
+    encode_reply_chunk_raw_values(request_id, reply_id, sequence, values_bytes.view_of())
+}
+
+/// Wraps an already-encoded `Reply` frame in `Runners.Rpcs.Effect`'s `Exit.Success(Reply.Encoded)`.
+pub fn encode_runner_effect_exit_ok(reply_frame: [u8]) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(4u64 + reply_frame.len())
+    let fmark = w.begin_default_frame()
+    w.byte(0u8) // Exit.Success
+    w.bytes(reply_frame)
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes `Exit.Success(void)` for `Ping`, `Notify`, `Envelope`, and `Stream` completion.
+pub fn encode_runner_void_exit_ok() -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(4u64)
+    let fmark = w.begin_default_frame()
+    w.byte(0u8) // Exit.Success(undefined)
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes `Exit.Failure(Cause.Fail(ClusterError))` for any `Runners.Rpcs` call.
+pub fn encode_runner_exit_cluster_error(err: ClusterError) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(96u64)
+    let fmark = w.begin_default_frame()
+    w.byte(1u8) // Exit.Failure
+    w.uvarint(1u64) // 1 Cause reason
+    let rm = w.begin_sized()
+    w.byte(0u8) // Cause.Fail
+    match err {
+        .EntityNotAssignedToRunner { address } => {
+            w.variant_prefix(TAG_ENTITY_NOT_ASSIGNED)
+            let am = w.begin_field_sized(FID_ADDRESS)
+            write_entity_address(mut w, address)
+            w.end_sized(am)
+        }
+        .MailboxFull { address } => {
+            w.variant_prefix(TAG_MAILBOX_FULL)
+            let am = w.begin_field_sized(FID_ADDRESS)
+            write_entity_address(mut w, address)
+            w.end_sized(am)
+        }
+        .AlreadyProcessingMessage { envelope_id, address } => {
+            w.variant_prefix(TAG_ALREADY_PROCESSING)
+            // Field order: address (0x2c6a2953) < envelopeId (0x52b07350)
+            let am = w.begin_field_sized(FID_ADDRESS)
+            write_entity_address(mut w, address)
+            w.end_sized(am)
+            w.field_str(FID_ENVELOPE_ID, envelope_id)
+        }
+    }
+    w.end_sized(rm)
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes `NonEmptyArray(Reply.Encoded)` for a `Runners.Rpcs.Stream` `RpcMessage.Chunk.values`.
+pub fn encode_runner_stream_chunk(reply_frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let total = 24u64
+    for frame in reply_frames.view_of() {
+        total = total + frame.len() + 8u64
+    }
+    let w = BinaryWriter.with_capacity(total)
+    let fmark = w.begin_default_frame()
+    w.uvarint(reply_frames.len())
+    for frame in reply_frames {
+        w.sized_bytes(frame)
+    }
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Encodes a `Schema.Defect()` payload for `RpcMessage.Defect`.
+pub fn encode_defect_frame(message: str) -> Vec<u8> {
+    let w = BinaryWriter.with_capacity(32u64 + message.len())
+    let fmark = w.begin_default_frame()
+    w.utf8(std.json.encode(message))
+    w.end_sized(fmark)
+    w.into_vec()
+}
+
+/// Decodes a `Runners.Rpcs.Effect` exit frame into either `Ok(reply_frame_bytes)` or `Err(ClusterError)`.
+pub fn decode_runner_effect_exit(exit_bytes: [u8]) -> Result<Vec<u8>, ClusterError> fails { BinaryError } {
+    let r = BinaryReader.new(exit_bytes)
+    let saved = r.enter_default_frame(exit_bytes)?
+    let tag = r.byte(exit_bytes)?
+    if tag == 0u8 {
+        let reply_bytes = r.take_vec(exit_bytes, r.remaining())?
+        r.exit(saved)
+        return .Ok(reply_bytes)
+    }
+    if tag != 1u8 {
+        fail .InvalidTag { tag: tag.to_u64() }
+    }
+    let count = r.uvarint(exit_bytes)?
+    if count == 0u64 {
+        fail .InvalidValue { expected: "non-empty cause" }
+    }
+    let rlen = r.uvarint(exit_bytes)?
+    let rsaved = r.enter(rlen)?
+    let rtag = r.byte(exit_bytes)?
+    if rtag != 0u8 {
+        fail .InvalidTag { tag: rtag.to_u64() }
+    }
+    let uk = r.byte(exit_bytes)?
+    if uk != K_VARIANT {
+        fail .InvalidTag { tag: uk.to_u64() }
+    }
+    let vtag = r.u32_le(exit_bytes)?
+    let address: Option<EntityAddress> = .None
+    let envelope_id: Option<str> = .None
+    while r.pos < r.end {
+        let ftag = r.uvarint(exit_bytes)?
+        let fid = (ftag / FIELD_WIRE_FACTOR).to_u32()
+        let kind = ftag % FIELD_WIRE_FACTOR
+        if fid == FID_ADDRESS && kind == FIELD_WIRE_SIZED {
+            let len = r.uvarint(exit_bytes)?
+            let asaved = r.enter(len)?
+            address = .Some(read_entity_address(mut r, exit_bytes)?)
+            r.exit(asaved)
+        } else if fid == FID_ENVELOPE_ID && kind == FIELD_WIRE_SIZED {
+            envelope_id = .Some(r.read_sized_str(exit_bytes)?)
+        } else {
+            r.skip_field_payload(exit_bytes, kind)?
+        }
+    }
+    r.exit(rsaved)
+    r.exit(saved)
+    let .Some(addr) = address else { fail .MissingField { name: "address" } }
+    if vtag == TAG_ENTITY_NOT_ASSIGNED {
+        .Err(.EntityNotAssignedToRunner { address: addr })
+    } else if vtag == TAG_MAILBOX_FULL {
+        .Err(.MailboxFull { address: addr })
+    } else if vtag == TAG_ALREADY_PROCESSING {
+        let .Some(eid) = envelope_id else { fail .MissingField { name: "envelopeId" } }
+        .Err(.AlreadyProcessingMessage { envelope_id: eid, address: addr })
+    } else {
+        fail .InvalidTag { tag: vtag.to_u64() }
+    }
+}
+
+// ============================================================================
+// Byte-for-Byte Compatibility Tests Against Recorded Effect 4.1.2 / 4.2.1 Frames
+// (Verbatim frames captured from Effect Cluster 4.1.2 / 4.2.1 BunClusterSocket)
+// ============================================================================
+
+priv const WIRE_EFFECT_REQUEST: str = "3AIhpx+/SIYS/2sHAMMCwQIgkJvBqh+0AqDz/rgREQViN2FkNmI3MTY5MjAzMzMxmJXFmhYw0Nu48jQJV2lyZVByb2JluOem2kACb2uwpqOrWROBro3OGw7g6KPuLwdkZWZhdWx0qPruwxlycSDAufaNFTACGgDg1eG5AwRyMcPEz8gNFgoRBl2+ofPgvwEYEwEEcjIcCnZVJKugz63MfANQVE+h37vsHAa46bWcIwiCgICAgICAIMDYoskrCAC2kxKiAQAA0J6Z2zYGdW5pdC0x6MPB5kgGAW5pZ2h0+Om9nRsGgsCoypo6yI/bySUCAQHw4LWiOQdSZXF1ZXN0mJnl/UoFUHJvYmWY3fOMTyEFMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWPInruZaxYAFIABeC12aXRhbGl6ZS1wcm9iZQExk7z14SkCAAAGRWZmZWN0AQA="
+priv const WIRE_FAILED_REQUEST: str = "4AIhpx+/SIYS/2sHAMcCxQIgkJvBqh+4AqDz/rgREQViN2FkNmI3MTY5MjAzMzMxmJXFmhY00Nu48jQJV2lyZVByb2JluOem2kAGZmFpbGVksKajq1kTga6NzhsO4Oij7i8HZGVmYXVsdKj67sMZcnEgwLn2jRUwAhoA4NXhuQMEcjHDxM/IDRYKEQZdvqHz4L8BGBMBBHIyHAp2VSSroM+tzHwDUFRPod+77BwGuOm1nCMIgoCAgICAgCDA2KLJKwgAtpMSogEAANCemds2BnVuaXQtMejDweZIBgFuaWdodPjpvZ0bBoLAqMqaOsiP28klAgEB8OC1ojkHUmVxdWVzdJiZ5f1KBVByb2JlmN3zjE8hBTBhZjc2NTE5MTZjZDQzZGQ4NDQ4ZWIyMTFjODAzMTljyJ67mWsWABSAAXgtdml0YWxpemUtcHJvYmUBMZO89eEpAgAABkVmZmVjdAEA"
+priv const WIRE_VOID_REQUEST: str = "/gEhpx+/SIYS/2sHAOUB4wEgkJvBqh/WAaDz/rgREQViN2FkNmI3MTY5MjAzMzMxmJXFmhYy0Nu48jQJV2lyZVByb2JluOem2kAEdm9pZLCmo6tZE4Gujc4bDuDoo+4vB2RlZmF1bHSo+u7DGQ4NINCemds2BnVuaXQtMfjpvZ0bBoLAqMqaOsiP28klAgEB8OC1ojkHUmVxdWVzdJiZ5f1KCVByb2JlVm9pZJjd84xPIQUwYWY3NjUxOTE2Y2Q0M2RkODQ0OGViMjExYzgwMzE5Y8ieu5lrFgAUgAF4LXZpdGFsaXplLXByb2JlATGTvPXhKQIAAAZFZmZlY3QBAA=="
+priv const WIRE_MOVED_REQUEST: str = "3wIhpx+/SIYS/2sHAMYCxAIgkJvBqh+3AqDz/rgREQViN2FkNmI3MTY5MjAzMzMxmJXFmhYz0Nu48jQJV2lyZVByb2JluOem2kAFbW92ZWSwpqOrWROBro3OGw7g6KPuLwdkZWZhdWx0qPruwxlycSDAufaNFTACGgDg1eG5AwRyMcPEz8gNFgoRBl2+ofPgvwEYEwEEcjIcCnZVJKugz63MfANQVE+h37vsHAa46bWcIwiCgICAgICAIMDYoskrCAC2kxKiAQAA0J6Z2zYGdW5pdC0x6MPB5kgGAW5pZ2h0+Om9nRsGgsCoypo6yI/bySUCAQHw4LWiOQdSZXF1ZXN0mJnl/UoFUHJvYmWY3fOMTyEFMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWPInruZaxYAFIABeC12aXRhbGl6ZS1wcm9iZQExk7z14SkCAAAGRWZmZWN0AQA="
+priv const WIRE_NOTIFY_REQUEST: str = "1AIhpx+/SIYS/2sHALsCuQIglLz14Smo9ZSEfawCCgaqhsug8/64EREFYjdhZDZiNzE2OTIwMzMzMZiVxZoWMNDbuPI0CVdpcmVQcm9iZbjnptpAAm9rsKajq1kTga6NzhsO4Oij7i8HZGVmYXVsdKj67sMZcnEgwLn2jRUwAhoA4NXhuQMEcjHDxM/IDRYKEQZdvqHz4L8BGBMBBHIyHAp2VSSroM+tzHwDUFRPod+77BwGuOm1nCMIgoCAgICAgCDA2KLJKwgAtpMSogEAANCemds2BnVuaXQtMejDweZIBgFuaWdodPjpvZ0bBoLAqMqaOsiP28klAgEBmJnl/UoFUHJvYmWY3fOMTyEFMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWPInruZaxYAFIABeC12aXRhbGl6ZS1wcm9iZQExAgAABk5vdGlmeQEA"
+priv const WIRE_ACK_REQUEST: str = "hgEhpx+/SIYS/2sHAGxrIJS89eEpqPWUhH1fCnBuJ9+YlcWaFjDQ27jyNAlXaXJlUHJvYmW456baQAJva7Cmo6tZE4Gujc4bDuDoo+4vB2RlZmF1bHT46b2dGwaCwKjKmjqAro3OGwaEwKjKmjrQ/Jq4ZQaEwKjKmjoCAAAIRW52ZWxvcGUBAA=="
+priv const WIRE_SUCCESS_REPLY: str = "SyGnH79IhhL/awECAAA9PCAAOSAKomEvzvjpvZ0bBoLAqMqaOoCujc4bBoTAqMqaOqioo/tmFQDpr5K0Ah7A2KLJKwgAtpMSogEAAA=="
+priv const WIRE_FAILED_REPLY: str = "SyGnH79IhhL/awECAAA9PCAAOSAKomEvzvjpvZ0bBoLAqMqaOoCujc4bBoTAqMqaOqioo/tmFQEBEgAK2Cfynsjh66h8BmxvY2tlZA=="
+priv const WIRE_VOID_REPLY: str = "NyGnH79IhhL/awECAAApKCAAJSAKomEvzvjpvZ0bBoLAqMqaOoCujc4bBoTAqMqaOqioo/tmAQA="
+priv const WIRE_MOVED_REPLY: str = "UiGnH79IhhL/awECAABEQyABAT8ACooY6QSYlcWaFjPQ27jyNAlXaXJlUHJvYmW456baQAVtb3ZlZLCmo6tZE4Gujc4bDuDoo+4vB2RlZmF1bHQ="
+
+test "decode and re-encode ALL 6 Effect 4.1.2/4.2.1 recorded request frames byte-for-byte" {
+    let cases: Vec<(str, str)> = [
+        ("effect", WIRE_EFFECT_REQUEST),
+        ("failed", WIRE_FAILED_REQUEST),
+        ("void", WIRE_VOID_REQUEST),
+        ("moved", WIRE_MOVED_REQUEST),
+        ("notify", WIRE_NOTIFY_REQUEST),
+        ("ack", WIRE_ACK_REQUEST),
+    ]
+    for c in cases {
+        let (_, b64) = c
+        let raw = std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+        let outer = decode_rpc_message(raw)?
+        match outer {
+            .Request { id, tag, payload, headers, is_notification, discard, trace_id, span_id, sampled } => {
+                let inner = decode_runner_rpc_request(tag, payload)?
+                let re_payload = encode_runner_rpc_payload(inner)
+                let re_outer = encode_rpc_message(.Request {
+                    id,
+                    tag,
+                    payload: re_payload,
+                    headers,
+                    is_notification,
+                    discard,
+                    trace_id,
+                    span_id,
+                    sampled,
+                })
+                let re_b64 = std.enc.base64_str(re_outer, std.enc.Base64.Standard)
+                assert re_b64 == b64
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "encode ALL 4 Effect 4.1.2/4.2.1 recorded reply frames byte-for-byte" {
+    let req_id: i64 = 1_000_000_000_001i64
+    let rep_id: i64 = 1_000_000_000_002i64
+
+    // 1. successReply: Exit.succeed({ total: 15, at: DateTimeUtc("2026-11-25T12:00:00.000Z") })
+    // 2026-11-25T12:00:00.000Z == 1795608000000 ms
+    let sw = BinaryWriter.new()
+    // Field order: total (fnv32("total")) < at (fnv32("at"))
+    sw.field_int(field_id("total"), 15i64)
+    let at_mark = sw.begin_field_sized(field_id("at"))
+    sw.i64_le(1_795_608_000_000i64)
+    sw.end_sized(at_mark)
+    let ok_reply = encode_reply_with_exit_success(req_id, rep_id, sw.into_vec())
+    let ok_frame = encode_rpc_message(.Exit {
+        request_id: .Num(0i64),
+        exit: encode_runner_effect_exit_ok(ok_reply),
+    })
+    assert std.enc.base64_str(ok_frame, std.enc.Base64.Standard) == WIRE_SUCCESS_REPLY
+
+    // 2. failedReply: Exit.fail(ProbeError { reason: "locked" })
+    // Note: ProbeError is Schema.TaggedError("ProbeError", { reason: Schema.String }).
+    // Inside Reply.WithExit, ProbeError is the sole error member (not a union) OR a tagged struct:
+    // Let's check: Schema.TaggedError encodes _tag + reason in default struct mode?
+    // Wait: in failedReply hex: `0a d827f29e c8e1eba87c 06 6c6f636b6564` -> wait `0a` is K_VARIANT!
+    // Because `Rpc.exitSchema` wraps `error` in `Union([ProbeError, ...])` or TaggedError compiles as variant!
+    let fw = BinaryWriter.new()
+    fw.variant_prefix(sentinel_tag("_tag", "ProbeError"))
+    fw.field_str(field_id("reason"), "locked")
+    let fail_reply = encode_reply_with_exit_fail(req_id, rep_id, fw.into_vec())
+    let fail_frame = encode_rpc_message(.Exit {
+        request_id: .Num(0i64),
+        exit: encode_runner_effect_exit_ok(fail_reply),
+    })
+    assert std.enc.base64_str(fail_frame, std.enc.Base64.Standard) == WIRE_FAILED_REPLY
+
+    // 3. voidReply: Exit.void
+    let void_reply = encode_reply_with_exit_success(req_id, rep_id, [])
+    let void_frame = encode_rpc_message(.Exit {
+        request_id: .Num(0i64),
+        exit: encode_runner_effect_exit_ok(void_reply),
+    })
+    assert std.enc.base64_str(void_frame, std.enc.Base64.Standard) == WIRE_VOID_REPLY
+
+    // 4. movedReply: ClusterError.EntityNotAssignedToRunner
+    let moved_addr = EntityAddress {
+        shard_id: ShardId { group: "default", id: 7i32 },
+        entity_type: "WireProbe",
+        entity_id: "moved",
+    }
+    let moved_exit = encode_runner_exit_cluster_error(.EntityNotAssignedToRunner { address: moved_addr.clone() })
+    let moved_frame = encode_rpc_message(.Exit {
+        request_id: .Num(0i64),
+        exit: moved_exit.clone(),
+    })
+    assert std.enc.base64_str(moved_frame, std.enc.Base64.Standard) == WIRE_MOVED_REPLY
+
+    // Verify decode_runner_effect_exit round-trips movedReply cleanly!
+    let decoded_moved = decode_runner_effect_exit(moved_exit)?
+    assert decoded_moved == .Err(.EntityNotAssignedToRunner { address: moved_addr })
+}
+
+test "Runner JSON round-trips identically with TS Effect Runner.encodeSync" {
+    let r = Runner {
+        address: RunnerAddress { host: "127.0.0.1", port: 34431i32 },
+        groups: ["blood", "default"],
+        weight: 1.0f64,
+    }
+    let js = r.to_json()
+    assert js == "{\"address\":{\"host\":\"127.0.0.1\",\"port\":34431},\"groups\":[\"blood\",\"default\"],\"weight\":1}"
+    let parsed = Runner.from_json(js)?
+    assert parsed == r
+}

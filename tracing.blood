@@ -1,0 +1,842 @@
+namespace blood_cluster
+
+/// Extracts an OpenTelemetry `TraceContext` from Effect Cluster wire trace fields
+/// (`traceId` 32-hex, `spanId` 16-hex, `sampled` bool).
+pub fn extract_parent_trace_context(
+    trace_id: Option<str>,
+    span_id: Option<str>,
+    sampled: Option<bool>,
+) -> Option<otel.TraceContext> {
+    let .Some(tid_s) = trace_id else {
+        return .None
+    }
+    let .Some(sid_s) = span_id else {
+        return .None
+    }
+    let .Some(tid) = std.log.TraceId.from_hex(tid_s) else {
+        return .None
+    }
+    let .Some(sid) = std.log.SpanId.from_hex(sid_s) else {
+        return .None
+    }
+    let is_sampled = sampled ?? true
+    let flags = if is_sampled { otel.TRACE_FLAG_SAMPLED } else { 0u8 }
+    .Some(otel.TraceContext {
+        span: std.log.SpanContext {
+            trace_id: tid,
+            span_id: sid,
+            flags,
+            is_remote: true,
+        },
+        trace_state: otel.TraceState.empty(),
+    })
+}
+
+/// Shareable tracing service for `blood_cluster` RPC/stream/persisted dispatch.
+/// Defaults to `ClusterTracer.Null` with zero allocation overhead when tracing is disabled.
+pub shareable service ClusterTracer default ClusterTracer.Null {
+    fn start_rpc_span(
+        name: str,
+        entity_type: str,
+        entity_id: str,
+        shard_key: str,
+        tag: str,
+        trace_id: Option<str>,
+        span_id: Option<str>,
+        sampled: Option<bool>,
+    ) -> Option<otel.Span>;
+    fn finish_rpc_span(move span: Option<otel.Span>, ok: bool, error_msg: Option<str>);
+    fn flush_spans();
+}
+
+/// Zero-cost no-op `ClusterTracer` layer (the default).
+pub layer ClusterTracer.Null: ClusterTracer {
+    fn start_rpc_span(
+        _name: str,
+        _entity_type: str,
+        _entity_id: str,
+        _shard_key: str,
+        _tag: str,
+        _trace_id: Option<str>,
+        _span_id: Option<str>,
+        _sampled: Option<bool>,
+    ) -> Option<otel.Span> {
+        .None
+    }
+    fn finish_rpc_span(move _span: Option<otel.Span>, _ok: bool, _error_msg: Option<str>) {}
+    fn flush_spans() {}
+}
+
+priv fn wall_unix_nanos() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+priv fn build_rpc_span(
+    mut tracer: otel.Tracer,
+    name: str,
+    entity_type: str,
+    entity_id: str,
+    shard_key: str,
+    tag: str,
+    trace_id: Option<str>,
+    span_id: Option<str>,
+    sampled: Option<bool>,
+) -> Option<otel.Span> needs { std.sys.Clock } {
+    let parent = extract_parent_trace_context(trace_id, span_id, sampled)
+    let span = tracer.start_span(name, .Server, parent, wall_unix_nanos())
+    if !span.is_recording() {
+        return .None
+    }
+    span.set_str("rpc.system", "effect-cluster")
+    span.set_str("rpc.service", entity_type)
+    span.set_str("rpc.method", tag)
+    span.set_str("effect.entity_id", entity_id)
+    span.set_str("effect.shard_id", shard_key)
+    .Some(span)
+}
+
+priv fn finalize_rpc_span(
+    move span_opt: Option<otel.Span>,
+    ok: bool,
+    error_msg: Option<str>,
+) -> Option<otel.SpanData> needs { std.sys.Clock } {
+    let .Some(span) = move span_opt else {
+        return .None
+    }
+    let end_ns = wall_unix_nanos()
+    if ok {
+        span.set_status(.Ok, "")
+    } else {
+        let msg = error_msg ?? "error"
+        span.set_status(.Error, msg.clone())
+        span.record_error("ClusterRpcError", msg, end_ns)
+    }
+    span.finish(end_ns)
+}
+
+// ============================================================================
+// Standard OTel Env & Resource Helpers (Kubernetes / OTel Collector compatible)
+// ============================================================================
+
+/// Parses standard `OTEL_TRACES_SAMPLER` + `OTEL_TRACES_SAMPLER_ARG` into an `otel.Sampler`.
+pub fn parse_otel_sampler(sampler_name: Option<str>, sampler_arg: Option<str>) -> otel.Sampler {
+    let ratio = match sampler_arg {
+        .Some(raw) => try { std.num.parse_f64(raw.trim())? } catch { _ => 1.0 }
+        .None => 1.0
+    }
+    let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    let name = match sampler_name {
+        .Some(s) => std.text.ascii_lower_str(s.trim())
+        .None => "parentbased_always_on"
+    }
+    if name == "always_on" {
+        otel.Sampler.always_on()
+    } else if name == "always_off" {
+        otel.Sampler.always_off()
+    } else if name == "traceidratio" {
+        otel.Sampler.trace_id_ratio(clamped)
+    } else if name == "parentbased_always_off" {
+        otel.Sampler.parent_based(otel.SampleRule.always_off())
+    } else if name == "parentbased_traceidratio" {
+        otel.Sampler.parent_based(otel.SampleRule.ratio(clamped))
+    } else {
+        otel.Sampler.parent_based(otel.SampleRule.always_on())
+    }
+}
+
+/// Parses `OTEL_EXPORTER_OTLP_PROTOCOL` or CLI values (`http/protobuf`, `protobuf`, `proto`, `http/json`, `json`).
+pub fn parse_otlp_protocol(raw: str) -> otel.OtlpProtocol {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    if norm == "json" || norm == "http/json" {
+        .Json
+    } else {
+        .Protobuf
+    }
+}
+
+priv fn resource_has_key(res: otel.Resource, key: str) -> bool {
+    for attr in res.attributes.view_of() {
+        if attr.key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds an OTel `Resource` from `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
+/// optional `POD_NAME` (`k8s.pod.name`), and a fallback `service.name`.
+pub fn build_otel_resource(
+    base: otel.Resource,
+    fallback_service_name: str,
+    pod_name: Option<str>,
+) -> otel.Resource {
+    let attrs: Vec<otel.Attribute> = []
+    for attr in base.attributes.view_of() {
+        attrs.push(attr.clone())
+    }
+    if !resource_has_key(base, "service.name") && !fallback_service_name.is_empty() {
+        attrs.push(otel.Attribute.str("service.name", fallback_service_name))
+    }
+    if !resource_has_key(base, "service.version") {
+        attrs.push(otel.Attribute.str("service.version", VERSION))
+    }
+    if pod_name is .Some(pod) {
+        if !pod.is_empty() && !resource_has_key(base, "k8s.pod.name") {
+            attrs.push(otel.Attribute.str("k8s.pod.name", pod))
+        }
+    }
+    otel.Resource.new(move attrs, base.schema_url.clone())
+}
+
+// ============================================================================
+// Live OTLP HTTP ClusterTracer (Non-blocking SharedBatchProcessor + Background Exporter)
+// ============================================================================
+
+/// Configuration for `OtelClusterTracer`.
+pub struct OtelClusterConfig {
+    pub service_name: str = "blood-cluster",
+    pub endpoint: str = otel.DEFAULT_OTLP_HTTP_ENDPOINT,
+    pub protocol: otel.OtlpProtocol = .Protobuf,
+    pub compression: otel.Compression = .None,
+    pub headers: Vec<(str, str)> = [],
+    pub resource: Option<otel.Resource> = .None,
+    pub sampler: Option<otel.Sampler> = .None,
+    pub sample_ratio: f64 = 1.0,
+    pub max_queue_size: u64 = 4096u64,
+    pub batch_size: u64 = 64u64,
+    pub flush_delay_ms: u64 = 250u64,
+    pub timeout_ms: u64 = 5_000u64,
+    pub max_retries: u32 = 2u32,
+}
+
+/// Builds an `OtelClusterConfig` from standard OpenTelemetry environment variables:
+/// - `OTEL_TRACES_EXPORTER` (`"none"` disables tracing unless `endpoint_override` is passed)
+/// - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` (normalized to `/v1/traces`)
+/// - `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf` default, or `http/json`)
+/// - `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_COMPRESSION`, `OTEL_EXPORTER_OTLP_TIMEOUT`
+/// - `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `POD_NAME`
+/// - `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`
+///
+/// Returns `.None` when tracing is disabled (`OTEL_TRACES_EXPORTER=none` or no endpoint configured
+/// and `endpoint_override` is `.None`).
+pub fn otel_config_from_env(
+    default_service_name: str,
+    endpoint_override: Option<str>,
+    protocol_override: Option<otel.OtlpProtocol>,
+) -> Option<OtelClusterConfig> needs { std.sys.Env } {
+    if std.sys.Env.var("OTEL_TRACES_EXPORTER") is .Some(exporter_kind) {
+        if std.text.ascii_lower_str(exporter_kind.trim()) == "none" && endpoint_override.is_none() {
+            return .None
+        }
+    }
+    let has_env_endpoint =
+        std.sys.Env.var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_some()
+        || std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
+    if endpoint_override.is_none() && !has_env_endpoint {
+        return .None
+    }
+
+    let env_http = try { otel.OtlpHttpConfig.from_env()? } catch { _ => otel.OtlpHttpConfig.default() }
+    let raw_endpoint = match endpoint_override {
+        .Some(ep) => ep
+        .None => env_http.endpoint.clone()
+    }
+    let endpoint = otel.normalize_traces_endpoint(raw_endpoint)
+    let protocol = match protocol_override {
+        .Some(p) => p
+        .None => env_http.protocol.clone()
+    }
+    let base_res = otel.resource_from_env()
+    let pod_name = std.sys.Env.var("POD_NAME")
+    let resource = build_otel_resource(base_res, default_service_name.clone(), pod_name)
+    let sampler = parse_otel_sampler(
+        std.sys.Env.var("OTEL_TRACES_SAMPLER"),
+        std.sys.Env.var("OTEL_TRACES_SAMPLER_ARG"),
+    )
+    let service_name = std.sys.Env.var("OTEL_SERVICE_NAME") ?? default_service_name
+
+    .Some(OtelClusterConfig {
+        service_name,
+        endpoint,
+        protocol,
+        compression: env_http.compression,
+        headers: env_http.headers,
+        resource: .Some(move resource),
+        sampler: .Some(sampler),
+        sample_ratio: 1.0,
+        max_queue_size: 4096u64,
+        batch_size: 64u64,
+        flush_delay_ms: 250u64,
+        timeout_ms: if env_http.timeout_ms > 0u64 { env_http.timeout_ms } else { 5_000u64 },
+        max_retries: 2u32,
+    })
+}
+
+/// Shared state for `OtelClusterTracer` and its optional dedicated background OTLP exporter.
+pub linear struct OtelTracerInner {
+    tracer: otel.Tracer,
+    batch: otel.SharedBatchProcessor,
+    exporter_cfg: otel.OtlpHttpConfig,
+    batch_size: u64,
+    flush_delay_ms: u64,
+    bg_running: bool,
+    wake_sink: std.sync.Sink<()>,
+    wake_rx: Option<std.sync.Channel<()>>,
+    stop: std.tasks.CancelSource,
+}
+
+/// Releases an `OtelTracerInner` shared handle cleanly.
+pub fn otel_tracer_release(move st: std.sync.Shared<std.sync.Mutex<OtelTracerInner>>) {
+    std.sync.Shared.release_mutex_with(move st) { move inner =>
+        let OtelTracerInner { batch, wake_sink, wake_rx, stop, .. } = move inner
+        otel.SharedBatchProcessor.release(move batch)
+        std.sync.Sink.release(move wake_sink)
+        match move wake_rx {
+            .Some(ch) => std.sync.Channel.release(move ch)
+            .None => ()
+        }
+        std.tasks.CancelSource.close(move stop)
+    }
+}
+
+/// Creates shared state for `OtelClusterTracer`.
+/// Normalizes `cfg.endpoint` via `otel.normalize_traces_endpoint` so base URLs like
+/// `http://10.0.1.5:4318` automatically target `/v1/traces`.
+pub fn otel_tracer_new(
+    cfg: OtelClusterConfig,
+) -> std.sync.Shared<std.sync.Mutex<OtelTracerInner>> needs { std.sys.Random } {
+    let sampler = match cfg.sampler {
+        .Some(s) => s.clone()
+        .None => {
+            let rule = if cfg.sample_ratio >= 1.0 {
+                otel.SampleRule.always_on()
+            } else if cfg.sample_ratio <= 0.0 {
+                otel.SampleRule.always_off()
+            } else {
+                otel.SampleRule.ratio(cfg.sample_ratio)
+            }
+            otel.Sampler.parent_based(rule)
+        }
+    }
+    let tcfg = otel.TracerConfig {
+        scope: otel.Scope.new("blood_cluster", VERSION, ""),
+        sampler: sampler.clone(),
+        limits: otel.SpanLimits.default(),
+    }
+    let tracer = try { otel.Tracer.new(move tcfg)? } catch {
+        std.os.Errno { .. } => otel.Tracer.seeded(otel.TracerConfig {
+            scope: otel.Scope.new("blood_cluster", VERSION, ""),
+            sampler,
+            limits: otel.SpanLimits.default(),
+        }, 0x517cc1b727220a95u64)
+    }
+    let resource = match cfg.resource {
+        .Some(r) => r.clone()
+        .None => build_otel_resource(otel.Resource.empty(), cfg.service_name.clone(), .None)
+    }
+    let bcfg = otel.BatchConfig {
+        max_queue_size: cfg.max_queue_size,
+        max_export_batch_size: cfg.batch_size,
+        scheduled_delay_ms: cfg.flush_delay_ms,
+        export_timeout_ms: cfg.timeout_ms,
+    }
+    let batch = otel.SharedBatchProcessor.new(move resource, bcfg)
+    let ecfg = otel.OtlpHttpConfig {
+        endpoint: otel.normalize_traces_endpoint(cfg.endpoint.clone()),
+        protocol: cfg.protocol.clone(),
+        compression: cfg.compression,
+        headers: cfg.headers.clone(),
+        timeout_ms: cfg.timeout_ms,
+        max_retries: cfg.max_retries,
+        initial_backoff_ms: 50u64,
+        max_backoff_ms: 500u64,
+        max_response_bytes: 1_048_576u64,
+    }
+    let wake_ch = std.sync.Channel.new<()>(1u64)
+    let wake_sink = wake_ch.sink()
+    std.sync.Shared.new_mutex(OtelTracerInner {
+        tracer: move tracer,
+        batch: move batch,
+        exporter_cfg: move ecfg,
+        batch_size: cfg.batch_size,
+        flush_delay_ms: cfg.flush_delay_ms,
+        bg_running: false,
+        wake_sink: move wake_sink,
+        wake_rx: .Some(move wake_ch),
+        stop: std.tasks.CancelSource.new(),
+    })
+}
+
+/// Returns live queue & export counters (`enqueued`, `dropped`, `exported`, `rejected`, `export_errors`).
+pub fn otel_tracer_stats(st: std.sync.Shared<std.sync.Mutex<OtelTracerInner>>) -> otel.BatchStats {
+    std.sync.Shared.with_mutex(st) { inner => inner.batch.stats() }
+}
+
+/// Returns the normalized OTLP endpoint configured on this tracer.
+pub fn otel_tracer_endpoint(st: std.sync.Shared<std.sync.Mutex<OtelTracerInner>>) -> str {
+    std.sync.Shared.with_mutex(st) { inner => inner.exporter_cfg.endpoint.clone() }
+}
+
+/// Signals the background OTLP exporter to flush remaining spans and exit.
+pub fn otel_tracer_stop(st: std.sync.Shared<std.sync.Mutex<OtelTracerInner>>) {
+    std.sync.Shared.with_mutex(st) { inner =>
+        inner.stop.cancel()
+        let _ = inner.wake_sink.try_send(())
+    }
+}
+
+/// Dedicated background OTLP HTTP export loop.
+///
+/// Spawn this in a `fork` task alongside `RunnerServer.serve`: RPC worker threads and
+/// `Sharding` maintenance threads never block on HTTP I/O — they enqueue finished spans into
+/// `SharedBatchProcessor` and signal `wake_sink`, while this task reuses a single
+/// `OtlpHttpExporter` and flushes on batch threshold, `flush_delay_ms` schedule, or shutdown.
+pub fn otel_tracer_run_exporter(
+    st: std.sync.Shared<std.sync.Mutex<OtelTracerInner>>,
+) needs { http.Client, std.sys.Clock } {
+    let (batch, ecfg, delay_ms, stop, wake_opt) = std.sync.Shared.with_mutex(st) { mut inner =>
+        inner.bg_running = true
+        let rx = std.mem.take(mut inner.wake_rx)
+        (
+            inner.batch.share(),
+            inner.exporter_cfg.clone(),
+            inner.flush_delay_ms,
+            inner.stop.share(),
+            move rx,
+        )
+    }
+    defer otel.SharedBatchProcessor.release(move batch)
+    defer std.tasks.CancelSource.close(move stop)
+
+    let .Some(wake_rx) = move wake_opt else {
+        std.sync.Shared.with_mutex(st) { mut inner =>
+            inner.bg_running = false
+        }
+        return
+    }
+    defer std.sync.Channel.release(move wake_rx)
+
+    let exp = otel.OtlpHttpExporter.new(move ecfg)
+    let wait_ns = if delay_ms == 0u64 { 100_000_000u64 } else { delay_ms * 1_000_000u64 }
+
+    loop () {
+        if stop.is_cancelled() {
+            break
+        }
+        let _ = wake_rx.recv_timeout(wait_ns)
+        if stop.is_cancelled() {
+            break
+        }
+        let now_ms = wall_unix_nanos() / 1_000_000u64
+        if batch.should_flush(now_ms) || !batch.is_empty() {
+            let _ = try { exp.flush_shared_batch(batch)? } catch { _ => otel.ExportResponse {} }
+        }
+        continue()
+    }
+
+    // Final drain on graceful shutdown before returning.
+    let _ = try { exp.flush_shared_all(batch)? } catch { _ => batch.stats() }
+    std.sync.Shared.with_mutex(st) { mut inner =>
+        inner.bg_running = false
+    }
+}
+
+/// Live OpenTelemetry `ClusterTracer` layer exporting OTLP HTTP spans to an OTel collector / Tempo.
+///
+/// When `otel_tracer_run_exporter` is running in a background task, `finish_rpc_span` and
+/// `flush_spans` are strictly non-blocking (enqueue + channel wakeup only). When no background
+/// exporter is running, `flush_spans` drains synchronously via `SharedBatchProcessor`.
+pub layer OtelClusterTracer(
+    move inner: std.sync.Shared<std.sync.Mutex<OtelTracerInner>>,
+): ClusterTracer needs { http.Client, std.sys.Clock } {
+    defer otel_tracer_release(move inner)
+    fn start_rpc_span(
+        name: str,
+        entity_type: str,
+        entity_id: str,
+        shard_key: str,
+        tag: str,
+        trace_id: Option<str>,
+        span_id: Option<str>,
+        sampled: Option<bool>,
+    ) -> Option<otel.Span> {
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            build_rpc_span(
+                mut st.tracer,
+                name,
+                entity_type,
+                entity_id,
+                shard_key,
+                tag,
+                trace_id,
+                span_id,
+                sampled,
+            )
+        }
+    }
+    fn finish_rpc_span(move span: Option<otel.Span>, ok: bool, error_msg: Option<str>) {
+        if finalize_rpc_span(move span, ok, error_msg) is .Some(data) {
+            let sync_flush: Option<(otel.SharedBatchProcessor, otel.OtlpHttpConfig)> =
+                std.sync.Shared.with_mutex(inner) { st =>
+                    let _ = st.batch.on_end(move data)
+                    if st.batch.len() >= st.batch_size {
+                        if st.bg_running {
+                            let _ = st.wake_sink.try_send(())
+                            .None
+                        } else {
+                            .Some((st.batch.share(), st.exporter_cfg.clone()))
+                        }
+                    } else {
+                        .None
+                    }
+                }
+            if move sync_flush is .Some((batch, ecfg)) {
+                defer otel.SharedBatchProcessor.release(move batch)
+                let exp = otel.OtlpHttpExporter.new(move ecfg)
+                let _ = try { exp.flush_shared_batch(batch)? } catch { _ => otel.ExportResponse {} }
+            }
+        }
+    }
+    fn flush_spans() {
+        let sync_flush: Option<(otel.SharedBatchProcessor, otel.OtlpHttpConfig)> =
+            std.sync.Shared.with_mutex(inner) { st =>
+                if st.batch.is_empty() {
+                    .None
+                } else if st.bg_running {
+                    let _ = st.wake_sink.try_send(())
+                    .None
+                } else {
+                    .Some((st.batch.share(), st.exporter_cfg.clone()))
+                }
+            }
+        if move sync_flush is .Some((batch, ecfg)) {
+            defer otel.SharedBatchProcessor.release(move batch)
+            let exp = otel.OtlpHttpExporter.new(move ecfg)
+            let _ = try { exp.flush_shared_all(batch)? } catch { _ => batch.stats() }
+        }
+    }
+}
+
+// ============================================================================
+// In-Memory ClusterTracer (for deterministic unit tests)
+// ============================================================================
+
+pub struct MemoryTracerInner {
+    tracer: otel.Tracer,
+    pub spans: Vec<otel.SpanData>,
+}
+
+priv fn release_mem_tracer_inner(move st: std.sync.Shared<std.sync.Mutex<MemoryTracerInner>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+pub fn memory_tracer_new(seed: u64) -> std.sync.Shared<std.sync.Mutex<MemoryTracerInner>> {
+    let tcfg = otel.TracerConfig {
+        scope: otel.Scope.new("blood_cluster", VERSION, ""),
+        sampler: otel.Sampler.parent_based(otel.SampleRule.always_on()),
+        limits: otel.SpanLimits.default(),
+    }
+    std.sync.Shared.new_mutex(MemoryTracerInner {
+        tracer: otel.Tracer.seeded(move tcfg, seed),
+        spans: [],
+    })
+}
+
+pub fn memory_tracer_spans(
+    st: std.sync.Shared<std.sync.Mutex<MemoryTracerInner>>,
+) -> Vec<otel.SpanData> {
+    std.sync.Shared.with_mutex(st) { inner => inner.spans.clone() }
+}
+
+pub layer MemoryClusterTracer(
+    move inner: std.sync.Shared<std.sync.Mutex<MemoryTracerInner>>,
+): ClusterTracer needs { std.sys.Clock } {
+    defer release_mem_tracer_inner(move inner)
+    fn start_rpc_span(
+        name: str,
+        entity_type: str,
+        entity_id: str,
+        shard_key: str,
+        tag: str,
+        trace_id: Option<str>,
+        span_id: Option<str>,
+        sampled: Option<bool>,
+    ) -> Option<otel.Span> {
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            build_rpc_span(
+                mut st.tracer,
+                name,
+                entity_type,
+                entity_id,
+                shard_key,
+                tag,
+                trace_id,
+                span_id,
+                sampled,
+            )
+        }
+    }
+    fn finish_rpc_span(move span: Option<otel.Span>, ok: bool, error_msg: Option<str>) {
+        if finalize_rpc_span(move span, ok, error_msg) is .Some(data) {
+            std.sync.Shared.with_mutex(inner) { mut st =>
+                st.spans.push(move data)
+            }
+        }
+    }
+    fn flush_spans() {}
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "tracing extracts Effect Cluster traceparent fields and encodes OTLP protobuf & JSON" {
+    let mem = memory_tracer_new(42u64)
+    let obs = mem.share()
+    defer std.sync.Shared.release_mutex(move obs)
+
+    provide {
+        std.sys.Clock.Live,
+        MemoryClusterTracer(move mem),
+    } {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736"
+        let sid = "00f067aa0ba902b7"
+
+        // 1. Sampled remote parent creates recording Server child span with same trace_id
+        let sp = ClusterTracer.start_rpc_span(
+            "BloodProbe.Echo",
+            "BloodProbe",
+            "entity-7",
+            "blood:12",
+            "Echo",
+            .Some(tid.clone()),
+            .Some(sid.clone()),
+            .Some(true),
+        )
+        assert sp.is_some()
+        ClusterTracer.finish_rpc_span(move sp, true, .None)
+
+        // 2. Unsampled remote parent is dropped by parent_based sampler
+        let unsampled = ClusterTracer.start_rpc_span(
+            "BloodProbe.Echo",
+            "BloodProbe",
+            "entity-8",
+            "blood:13",
+            "Echo",
+            .Some(tid.clone()),
+            .Some(sid.clone()),
+            .Some(false),
+        )
+        assert unsampled.is_none()
+        ClusterTracer.finish_rpc_span(move unsampled, true, .None)
+
+        // 3. Error span records status Error + error event
+        let err_sp = ClusterTracer.start_rpc_span(
+            "BloodProbe.Fail",
+            "BloodProbe",
+            "entity-9",
+            "blood:14",
+            "Fail",
+            .Some(tid),
+            .Some(sid),
+            .Some(true),
+        )
+        ClusterTracer.finish_rpc_span(move err_sp, false, .Some("unit-closed"))
+    }
+
+    let spans = memory_tracer_spans(obs)
+    assert spans.len() == 2u64
+
+    let s0 = spans[0].clone()
+    assert s0.context.span.trace_id.to_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+    let .Some(psid0) = s0.parent_span_id else {
+        assert false
+        return
+    }
+    assert psid0.to_hex() == "00f067aa0ba902b7"
+    assert s0.context.span.span_id.to_hex() != "00f067aa0ba902b7"
+    assert s0.parent_is_remote
+    assert s0.status.code == .Ok
+
+    let s1 = spans[1].clone()
+    assert s1.status.code == .Error
+    assert s1.status.message == "unit-closed"
+    assert s1.events.len() == 1u64
+
+    // Round-trip OTLP Protobuf and JSON encoding!
+    let res = otel.Resource.with_service_name("blood-cluster-test")
+    let proto_bytes = otel.encode_spans_proto(res.clone(), spans.view_of())
+    let decoded = otel.decode_export_trace_request(proto_bytes)?
+    assert decoded.resource_spans.len() == 1u64
+    assert decoded.resource_spans[0].scope_spans[0].spans.len() == 2u64
+
+    let json_payload = otel.encode_spans_json(res, spans.view_of())
+    assert json_payload.contains("4bf92f3577b34da6a3ce929d0e0e4736")
+    assert json_payload.contains("00f067aa0ba902b7")
+    assert json_payload.contains("effect-cluster")
+}
+
+test "OTel endpoint normalization, sampler parsing, and resource attribute merging" {
+    assert otel.normalize_traces_endpoint("http://10.0.1.5:4318") == "http://10.0.1.5:4318/v1/traces"
+    assert otel.normalize_traces_endpoint("http://10.0.1.5:4318/") == "http://10.0.1.5:4318/v1/traces"
+    assert otel.normalize_traces_endpoint("http://10.0.1.5:4318/v1/traces") == "http://10.0.1.5:4318/v1/traces"
+
+    assert parse_otlp_protocol("http/protobuf") == .Protobuf
+    assert parse_otlp_protocol("protobuf") == .Protobuf
+    assert parse_otlp_protocol("http/json") == .Json
+    assert parse_otlp_protocol("json") == .Json
+
+    let s_off = parse_otel_sampler(.Some("always_off"), .None)
+    let .Some(tid) = std.log.TraceId.from_hex("4bf92f3577b34da6a3ce929d0e0e4736") else {
+        assert false
+        return
+    }
+    assert s_off.decide(.None, tid) == .Drop
+
+    let s_on = parse_otel_sampler(.Some("parentbased_always_on"), .None)
+    assert s_on.decide(.None, tid) == .RecordAndSample
+
+    let base = otel.Resource.new([otel.Attribute.str("deployment.environment", "production")], "")
+    let merged = build_otel_resource(base, "production-blood-cluster", .Some("blood-pod-0"))
+    assert resource_has_key(merged, "deployment.environment")
+    assert resource_has_key(merged, "service.name")
+    assert resource_has_key(merged, "service.version")
+    assert resource_has_key(merged, "k8s.pod.name")
+}
+
+priv fn run_fake_otlp_collector(
+    ch: std.sync.Channel<std.os.Fd>,
+    captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs { std.sys.Net } {
+    let l_res: Result<std.os.Fd, std.sync.ChannelClosed> = try { .Ok(ch.recv()?) } catch { e => .Err(e) }
+    let .Ok(listener) = move l_res else {
+        return
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let client_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+    let .Ok(fd) = move client_res else {
+        return
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let n = try { std.sys.Net.recv_upto(fd, mut chunk, 4096u64)? } catch { _ => 0u64 }
+    if n > 0u64 {
+        req.push_bytes(chunk.view_of())
+        let req_s = std.text.from_utf8_lossy(req.view_of())
+        std.sync.Shared.with_mutex(captured) { mut list =>
+            list.push(req_s)
+        }
+    }
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(resp))
+}
+
+priv fn drain_fd_ch(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+test "OtelClusterTracer background exporter normalizes base endpoint and flushes asynchronously" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listener = std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 },
+        )?
+        let port = try { std.sys.Net.local_port(listener)? } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let l_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer drain_fd_ch(move l_ch)
+        match l_ch.try_send(move listener) {
+            .Ok(()) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+        }
+        std.sync.Channel.close(l_ch)
+
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        let cap_reader = captured.share()
+        defer std.sync.Shared.release_mutex(move cap_reader)
+
+        // Intentionally pass base URL WITHOUT /v1/traces (standard OTLP HTTP collector format http://<node>:4318).
+        let tracer_st = otel_tracer_new(OtelClusterConfig {
+            service_name: "production-blood-shadow",
+            endpoint: "http://127.0.0.1:${port}",
+            protocol: .Json,
+            batch_size: 2u64,
+            flush_delay_ms: 50u64,
+        })
+        assert otel_tracer_endpoint(tracer_st) == "http://127.0.0.1:${port}/v1/traces"
+        let tracer_bg = tracer_st.share()
+        let tracer_obs = tracer_st.share()
+
+        scope {
+            let collector = fork {
+                run_fake_otlp_collector(l_ch, captured)
+            }
+            let exporter = fork {
+                otel_tracer_run_exporter(tracer_bg)
+            }
+            provide { OtelClusterTracer(move tracer_st) } {
+                let s1 = ClusterTracer.start_rpc_span(
+                    "Shadow.Ping",
+                    "Shadow",
+                    "unit-42",
+                    "blood:1",
+                    "Ping",
+                    .Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+                    .Some("00f067aa0ba902b7"),
+                    .Some(true),
+                )
+                ClusterTracer.finish_rpc_span(move s1, true, .None)
+
+                let s2 = ClusterTracer.start_rpc_span(
+                    "Shadow.Ping",
+                    "Shadow",
+                    "unit-43",
+                    "blood:2",
+                    "Ping",
+                    .Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+                    .Some("00f067aa0ba902b7"),
+                    .Some(true),
+                )
+                ClusterTracer.finish_rpc_span(move s2, true, .None)
+                ClusterTracer.flush_spans()
+            }
+            std.sys.Clock.sleep(std.time.millis(120i64))
+            otel_tracer_stop(tracer_obs)
+            std.tasks.Task.join_ok(move exporter)
+            std.tasks.Task.join_ok(move collector)
+        }
+
+        let stats = otel_tracer_stats(tracer_obs)
+        otel_tracer_release(move tracer_bg)
+        otel_tracer_release(move tracer_obs)
+        std.sync.Shared.release_mutex(move captured)
+
+        assert stats.enqueued == 2u64
+        assert stats.exported == 2u64
+        assert stats.export_errors == 0u64
+
+        let reqs = std.sync.Shared.with_mutex(cap_reader) { list => list.clone() }
+        assert reqs.len() == 1u64
+        assert reqs[0].contains("POST /v1/traces HTTP/1.1")
+        assert reqs[0].contains("production-blood-shadow")
+        assert reqs[0].contains("4bf92f3577b34da6a3ce929d0e0e4736")
+    }
+}

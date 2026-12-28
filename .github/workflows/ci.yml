@@ -1,0 +1,49 @@
+name: CI (Linux)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.24 (linux-x86_64)
+        run: |
+          set -euo pipefail
+          TARBALL="blood-0.0.24-linux-x86_64.tar.gz"
+          SHA256="e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/${TARBALL}" -o "/tmp/${TARBALL}"
+          echo "${SHA256}  /tmp/${TARBALL}" | sha256sum -c -
+          sudo mkdir -p /opt/blood
+          sudo tar -xzf "/tmp/${TARBALL}" -C /opt/blood
+          sudo ln -sf /opt/blood/blood /usr/local/bin/blood
+          blood --version
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Ensure Clang 16+, LLD, and PostgreSQL binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld postgresql
+
+      - name: Check & test Blood package (Linux epoll/signalfd)
+        run: |
+          blood pkg fetch
+          blood check --all-errors
+          blood test
+
+      - name: Build release runner binary
+        run: |
+          mkdir -p target
+          blood build blood_cluster.probe.main --release --opt 3 --lto thin -o target/blood-probe-runner
+          ls -lh target/blood-probe-runner
+
+      - name: Run live TypeScript Effect 4.2.1 <-> Blood interop suite
+        working-directory: interop
+        run: |
+          bun install --frozen-lockfile
+          bun run interop

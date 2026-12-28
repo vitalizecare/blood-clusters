@@ -1,0 +1,389 @@
+namespace blood_cluster
+
+/// Bit-mix applied by Effect's `Hash.optimize` and `cluster/internal/hash.ts`.
+@overflow(wrap)
+pub fn hash_optimize(n: i32) -> i32 {
+    let u = n.to_u32()
+    let mixed = (u & 0xbfff_ffffu32) | ((u >> 1u32) & 0x4000_0000u32)
+    mixed.to_i32()
+}
+
+/// Exact port of Effect's `Hash.string` / `cluster/internal/hash.ts:hashString`.
+/// Hashes UTF-16 code units from back to front with djb2 (`h = (h * 33) ^ code_unit`)
+/// followed by `hash_optimize`.
+@overflow(wrap)
+pub fn hash_string(s: str) -> i32 {
+    // Fast path for pure ASCII (almost all entity IDs, shard IDs, and host:port keys).
+    let n = s.len()
+    let ascii = true
+    for i in 0u64..n {
+        if s.byte(i) > 0x7fu8 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        let h: u32 = 5381u32
+        let i = n
+        while i > 0u64 {
+            i = i - 1u64
+            h = (h * 33u32) ^ s.byte(i).to_u32()
+        }
+        return hash_optimize(h.to_i32())
+    }
+    // Non-ASCII: expand Unicode scalars to UTF-16 code units to match JS `charCodeAt`.
+    let units: Vec<u16> = []
+    for ch in s.chars() {
+        if ch <= 0xffffu32 {
+            units.push(ch.to_u16())
+        } else {
+            let v = ch - 0x10000u32
+            units.push((0xd800u32 + (v >> 10u32)).to_u16())
+            units.push((0xdc00u32 + (v & 0x3ffu32)).to_u16())
+        }
+    }
+    let h: u32 = 5381u32
+    let i = units.len()
+    while i > 0u64 {
+        i = i - 1u64
+        h = (h * 33u32) ^ units[i].to_u32()
+    }
+    hash_optimize(h.to_i32())
+}
+
+/// Exact port of Effect `Sharding.getShardId`: `Math.abs(hashString(entityId) % shardsPerGroup) + 1`.
+pub fn shard_index_for_entity(entity_id: str, shards_per_group: i32) -> i32 requires shards_per_group > 0i32 {
+    let rem = hash_string(entity_id) % shards_per_group
+    let abs_rem = if rem < 0i32 { -rem } else { rem }
+    abs_rem + 1i32
+}
+
+/// One virtual point on the consistent-hashing ring.
+pub struct RingPoint {
+    pub hash: i32,
+    pub key: str,
+}
+
+/// One shard's nearest-node distance used in `HashRing.get_shards` pass 1.
+priv struct ShardDist {
+    shard: u64,
+    key: str,
+    distance: u64,
+}
+
+/// Weighted consistent-hashing ring matching Effect's `HashRing` byte-for-byte.
+pub struct HashRing {
+    pub base_weight: u64,
+    pub total_weight: f64,
+    pub nodes: Map<str, f64>,
+    pub ring: Vec<RingPoint>,
+}
+
+pub fn HashRing.new(base_weight: u64) -> HashRing {
+    let bw = if base_weight < 1u64 { 1u64 } else { base_weight }
+    HashRing {
+        base_weight: bw,
+        total_weight: 0.0f64,
+        nodes: Map.new(),
+        ring: [],
+    }
+}
+
+pub fn HashRing.default() -> HashRing {
+    HashRing.new(128u64)
+}
+
+priv fn cmp_ring_point(a: RingPoint, b: RingPoint) -> Ordering {
+    if a.hash < b.hash {
+        return .Less
+    }
+    if a.hash > b.hash {
+        return .Greater
+    }
+    std.bytes.cmp(a.key, b.key)
+}
+
+priv fn cmp_shard_dist(a: ShardDist, b: ShardDist) -> Ordering {
+    if a.distance < b.distance {
+        return .Less
+    }
+    if a.distance > b.distance {
+        return .Greater
+    }
+    if a.shard < b.shard {
+        return .Less
+    }
+    if a.shard > b.shard {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn abs_diff_i32(a: i32, b: i32) -> u64 {
+    let diff = a.to_i64() - b.to_i64()
+    if diff < 0i64 { (-diff).to_u64() } else { diff.to_u64() }
+}
+
+priv fn update_total_weight(mut r: HashRing) {
+    let keys: Vec<str> = []
+    for k in r.nodes.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => std.bytes.cmp(a, b) }
+    let total: f64 = 0.0f64
+    for k in keys {
+        if r.nodes.get_view(k) is .Some(w) {
+            total = total + w
+        }
+    }
+    r.total_weight = total
+}
+
+/// Adds or updates a node key in the ring with relative `weight` (clamped >= 0.1).
+pub fn HashRing.add(mut r: HashRing, key: str, weight: f64) {
+    let clamped = if weight < 0.1f64 { 0.1f64 } else { weight }
+    let remove_old = false
+    if r.nodes.get_view(key) is .Some(existing) {
+        if existing == clamped {
+            return
+        }
+        remove_old = true
+    }
+    r.nodes.insert(key.clone(), clamped)
+    if remove_old {
+        let kept: Vec<RingPoint> = []
+        for p in r.ring {
+            if p.key != key {
+                kept.push(RingPoint { hash: p.hash, key: p.key.clone() })
+            }
+        }
+        r.ring = kept
+    }
+    let count = std.f64.round(clamped * r.base_weight.to_f64()).to_u64()
+    let i = count
+    while i > 0u64 {
+        let vkey = "$key:$i"
+        r.ring.push(RingPoint { hash: hash_string(vkey), key: key.clone() })
+        i = i - 1u64
+    }
+    r.ring.sort_by { a, b => cmp_ring_point(a, b) }
+    update_total_weight(mut r)
+}
+
+/// Removes a node key from the ring if present.
+pub fn HashRing.remove(mut r: HashRing, key: str) {
+    if !r.nodes.contains(key) {
+        return
+    }
+    let _ = r.nodes.remove(key)
+    let kept: Vec<RingPoint> = []
+    for p in r.ring {
+        if p.key != key {
+            kept.push(RingPoint { hash: p.hash, key: p.key.clone() })
+        }
+    }
+    r.ring = kept
+    update_total_weight(mut r)
+}
+
+priv fn get_index_for_input(r: HashRing, hash: i32, exclude: Option<Set<str>>) -> (u64, u64) {
+    let len = r.ring.len()
+    let lo: u64 = 0u64
+    let hi: i64 = len.to_i64() - 1i64
+    while lo.to_i64() <= hi {
+        let mid = (lo + hi.to_u64()) / 2u64
+        if r.ring[mid].hash >= hash {
+            hi = mid.to_i64() - 1i64
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    let a = if lo == len { lo - 1u64 } else { lo }
+    let dist_a = abs_diff_i32(r.ring[a].hash, hash)
+    match exclude {
+        .None => {
+            if lo == 0u64 {
+                return (a, dist_a)
+            }
+            let b = lo - 1u64
+            let dist_b = abs_diff_i32(r.ring[b].hash, hash)
+            if dist_a <= dist_b { (a, dist_a) } else { (b, dist_b) }
+        }
+        .Some(ex) => {
+            if !ex.contains(r.ring[a].key) {
+                return (a, dist_a)
+            }
+            let right_span = len - lo
+            let range = if lo > right_span { lo } else { right_span }
+            for step in 1u64..=range {
+                if lo >= step {
+                    let left_idx = lo - step
+                    if left_idx < len && !ex.contains(r.ring[left_idx].key) {
+                        return (left_idx, abs_diff_i32(r.ring[left_idx].hash, hash))
+                    }
+                }
+                let right_idx = lo + step
+                if right_idx < len && !ex.contains(r.ring[right_idx].key) {
+                    return (right_idx, abs_diff_i32(r.ring[right_idx].hash, hash))
+                }
+            }
+            (a, dist_a)
+        }
+    }
+}
+
+/// Routes a single string key to a node on the ring.
+pub fn HashRing.get(r: HashRing, input: str) -> Option<str> {
+    if r.ring.len() == 0u64 {
+        return .None
+    }
+    let (idx, _) = get_index_for_input(r, hash_string(input), .None)
+    .Some(r.ring[idx].key.clone())
+}
+
+/// Computes the balanced shard distribution for `count` shards (`0..count`),
+/// matching Effect's `HashRing.getShards(ring, count)` identically.
+pub fn HashRing.get_shards(r: HashRing, count: u64) -> Option<Vec<str>> {
+    if r.ring.len() == 0u64 {
+        return .None
+    }
+    let shards: Vec<str> = []
+    let assigned: Vec<bool> = []
+    let shard_hashes: Vec<i32> = []
+    let distances: Vec<ShardDist> = []
+    for s in 0u64..count {
+        shards.push("")
+        assigned.push(false)
+        let h = hash_string("shard-$s")
+        shard_hashes.push(h)
+        let (idx, dist) = get_index_for_input(r, h, .None)
+        distances.push(ShardDist {
+            shard: s,
+            key: r.ring[idx].key.clone(),
+            distance: dist,
+        })
+    }
+    distances.sort_by { a, b => cmp_shard_dist(a, b) }
+
+    let allocations: Map<str, u64> = Map.new()
+    let exclude: Set<str> = Set.new()
+    let node_count_total = r.nodes.len()
+
+    // Pass 1: allocate closest nodes up to their max share.
+    for d in distances {
+        if exclude.contains(d.key) {
+            continue
+        }
+        shards[d.shard] = d.key.clone()
+        assigned[d.shard] = true
+        let next_alloc = (allocations.get_view(d.key) ?? 0u64) + 1u64
+        allocations.insert(d.key.clone(), next_alloc)
+        let w = r.nodes.get_view(d.key) ?? 1.0f64
+        let raw_max = std.f64.floor(count.to_f64() * (w / r.total_weight)).to_u64()
+        let max_per_node = if raw_max < 1u64 { 1u64 } else { raw_max }
+        if next_alloc >= max_per_node {
+            let _ = exclude.insert(d.key.clone())
+        }
+    }
+
+    // Pass 2: allocate remaining shards in shard-index order (matching JS Set insertion order).
+    let all_at_max = exclude.len() == node_count_total
+    for s in 0u64..count {
+        if assigned[s] {
+            continue
+        }
+        let ex_opt: Option<Set<str>> = if all_at_max { .None } else { .Some(exclude.clone()) }
+        let (idx, _) = get_index_for_input(r, shard_hashes[s], ex_opt)
+        let node_key = r.ring[idx].key.clone()
+        shards[s] = node_key.clone()
+        if all_at_max {
+            continue
+        }
+        let next_alloc = (allocations.get_view(node_key) ?? 0u64) + 1u64
+        allocations.insert(node_key.clone(), next_alloc)
+        let w = r.nodes.get_view(node_key) ?? 1.0f64
+        let raw_max = std.f64.floor(count.to_f64() * (w / r.total_weight)).to_u64()
+        let max_per_node = if raw_max < 1u64 { 1u64 } else { raw_max }
+        if next_alloc >= max_per_node {
+            let _ = exclude.insert(node_key)
+            if exclude.len() == node_count_total {
+                all_at_max = true
+            }
+        }
+    }
+    .Some(shards)
+}
+
+test "hash_string matches Effect 4.2.1 golden vectors" {
+    assert hash_string("") == 5381i32
+    assert hash_string("a") == 177604i32
+    assert hash_string("hello") == 181380007i32
+    assert hash_string("world") == 164394279i32
+    assert hash_string("shard-0") == -146079948i32
+    assert hash_string("shard-1") == 996025333i32
+    assert hash_string("shard-299") == -985260138i32
+    assert hash_string("unit-1") == -490990849i32
+    assert hash_string("127.0.0.1:34431:1") == 401012590i32
+    assert hash_string("10.0.0.1:8080:128") == 945410016i32
+    assert hash_string("blood-runner-1:9000") == -210133827i32
+    assert hash_string("33:11") == 114666079i32
+    assert hash_string("ok") == 5861345i32
+    assert hash_string("failed") == 47297318i32
+    assert hash_string("moved") == 164136976i32
+}
+
+test "shard_index_for_entity matches Effect 4.2.1 Sharding.getShardId" {
+    assert shard_index_for_entity("unit-1", 300i32) == 50i32
+    assert shard_index_for_entity("33:11", 300i32) == 80i32
+    assert shard_index_for_entity("c-1", 300i32) == 75i32
+    assert shard_index_for_entity("ok", 300i32) == 246i32
+    assert shard_index_for_entity("failed", 300i32) == 219i32
+    assert shard_index_for_entity("moved", 300i32) == 77i32
+    assert shard_index_for_entity("user-999999", 300i32) == 42i32
+    assert shard_index_for_entity("hospital:42:unit:7", 300i32) == 5i32
+}
+
+test "HashRing.get_shards matches Effect 4.2.1 byte-for-byte across weights and removal" {
+    let ring = HashRing.default()
+    ring.add("10.0.0.1:8001", 1.0f64)
+    ring.add("10.0.0.2:8002", 2.0f64)
+    ring.add("10.0.0.3:8003", 1.0f64)
+    let .Some(got) = ring.get_shards(32u64) else {
+        assert false
+        return
+    }
+    let expected: Vec<str> = [
+        "10.0.0.2:8002", "10.0.0.2:8002", "10.0.0.2:8002", "10.0.0.3:8003",
+        "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.1:8001", "10.0.0.1:8001",
+        "10.0.0.2:8002", "10.0.0.1:8001", "10.0.0.2:8002", "10.0.0.1:8001",
+        "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.2:8002", "10.0.0.2:8002",
+        "10.0.0.2:8002", "10.0.0.2:8002", "10.0.0.3:8003", "10.0.0.2:8002",
+        "10.0.0.1:8001", "10.0.0.2:8002", "10.0.0.1:8001", "10.0.0.2:8002",
+        "10.0.0.1:8001", "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.2:8002",
+        "10.0.0.2:8002", "10.0.0.2:8002", "10.0.0.2:8002", "10.0.0.1:8001",
+    ]
+    assert got.len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert got[i] == expected[i]
+    }
+
+    ring.remove("10.0.0.2:8002")
+    let .Some(got2) = ring.get_shards(32u64) else {
+        assert false
+        return
+    }
+    let expected2: Vec<str> = [
+        "10.0.0.3:8003", "10.0.0.1:8001", "10.0.0.3:8003", "10.0.0.3:8003",
+        "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.1:8001", "10.0.0.1:8001",
+        "10.0.0.3:8003", "10.0.0.1:8001", "10.0.0.1:8001", "10.0.0.1:8001",
+        "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.1:8001", "10.0.0.1:8001",
+        "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.1:8001",
+        "10.0.0.1:8001", "10.0.0.1:8001", "10.0.0.1:8001", "10.0.0.3:8003",
+        "10.0.0.1:8001", "10.0.0.3:8003", "10.0.0.3:8003", "10.0.0.3:8003",
+        "10.0.0.3:8003", "10.0.0.1:8001", "10.0.0.1:8001", "10.0.0.1:8001",
+    ]
+    assert got2.len() == expected2.len()
+    for i in 0u64..expected2.len() {
+        assert got2[i] == expected2[i]
+    }
+}

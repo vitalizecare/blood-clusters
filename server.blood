@@ -1,0 +1,1729 @@
+namespace blood_cluster
+
+/// Error raised by `RunnerServer` or `RunnerClient` TCP transport operations.
+@derive(Eq, Show)
+pub enum ServerError {
+    Io { message: str },
+    InvalidAddress { host: str },
+    Protocol { error: BinaryError },
+    Cluster { error: ClusterError },
+    Closed,
+}
+
+/// Parses a runner `host` + `port` into a `std.sys.SocketAddr` (IPv4 or IPv6).
+pub fn parse_socket_addr(host: str, port: i32) -> std.sys.SocketAddr fails { ServerError } {
+    let p = port.to_u16()
+    if host == "localhost" || host == "127.0.0.1" {
+        return .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: p }
+    }
+    if host == "0.0.0.0" || host == "" {
+        return .V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: p }
+    }
+    if host == "::1" {
+        return .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: p, scope_id: 0u32 }
+    }
+    if host == "::" {
+        return .V6 { ip: std.sys.Ipv6Addr.UNSPECIFIED, port: p, scope_id: 0u32 }
+    }
+    let v4_res: Result<std.sys.Ipv4Addr, std.Malformed> = try {
+        .Ok(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        e => .Err(e)
+    }
+    if v4_res is .Ok(ip) {
+        return .V4 { ip, port: p }
+    }
+    let v6 = try { std.sys.Ipv6Addr.parse(host)? } catch {
+        std.Malformed { .. } => fail .InvalidAddress { host: host.clone() }
+    }
+    .V6 { ip: v6, port: p, scope_id: 0u32 }
+}
+
+priv fn io_err(e: std.sys.IoError) -> ServerError {
+    .Io { message: "io error on ${e.path}" }
+}
+
+// ============================================================================
+// Single-Poll Reactor State (1 kqueue/epoll loop multiplexes all TCP peers)
+// ============================================================================
+
+priv const TOKEN_LISTENER: u64 = 0u64
+priv const TOKEN_WAKER: u64 = 1u64
+priv const TOKEN_CONN_BASE: u64 = 2u64
+
+@derive(Eq, Hash)
+priv struct ConnRpcKey {
+    conn_id: u64,
+    rpc_id: RpcId,
+}
+
+/// Shared registry mapping `(conn_id, rpc_id)` -> active cancel/ack handles across workers.
+priv linear struct RpcRegistry {
+    sinks: SinkSlab,
+    cancels: CancelSlab,
+    in_flight_cancels: Map<ConnRpcKey, u64>,
+    in_flight_acks: Map<ConnRpcKey, u64>,
+    conn_rpcs: Map<u64, Vec<RpcId>>,
+}
+
+priv fn release_rpc_registry(move st: RpcRegistry) {
+    let RpcRegistry { sinks, cancels, .. } = move st
+    SinkSlab.close_all(move sinks)
+    CancelSlab.close_all(move cancels)
+}
+
+priv fn reg_track_rpc_id(mut st: RpcRegistry, conn_id: u64, rpc_id: RpcId) {
+    let list = match st.conn_rpcs.remove(conn_id) {
+        .Some(existing) => existing
+        .None => []
+    }
+    list.push(rpc_id.clone())
+    st.conn_rpcs.insert(conn_id, list)
+}
+
+priv fn reg_register_cancel(
+    reg: std.sync.Mutex<RpcRegistry>,
+    conn_id: u64,
+    rpc_id: RpcId,
+    move cancel: std.tasks.CancelSource,
+) -> u64 {
+    let key = ConnRpcKey { conn_id, rpc_id: rpc_id.clone() }
+    reg.with { mut st =>
+        let cid = st.cancels.insert(move cancel)
+        if st.in_flight_cancels.remove(key) is .Some(old) {
+            st.cancels.cancel_and_remove(old)
+        }
+        st.in_flight_cancels.insert(key, cid)
+        reg_track_rpc_id(mut st, conn_id, rpc_id)
+        cid
+    }
+}
+
+priv fn reg_register_stream(
+    reg: std.sync.Mutex<RpcRegistry>,
+    conn_id: u64,
+    rpc_id: RpcId,
+    move cancel: std.tasks.CancelSource,
+    move ack_sink: std.sync.Sink<()>,
+) -> (u64, u64) {
+    let key = ConnRpcKey { conn_id, rpc_id: rpc_id.clone() }
+    reg.with { mut st =>
+        let cid = st.cancels.insert(move cancel)
+        if st.in_flight_cancels.remove(key) is .Some(old) {
+            st.cancels.cancel_and_remove(old)
+        }
+        st.in_flight_cancels.insert(key.clone(), cid)
+        let aid = st.sinks.insert(move ack_sink)
+        if st.in_flight_acks.remove(key) is .Some(old) {
+            st.sinks.close_and_remove(old)
+        }
+        st.in_flight_acks.insert(key, aid)
+        reg_track_rpc_id(mut st, conn_id, rpc_id)
+        (cid, aid)
+    }
+}
+
+priv fn reg_unregister(
+    reg: std.sync.Mutex<RpcRegistry>,
+    conn_id: u64,
+    rpc_id: RpcId,
+    cid: u64,
+    aid_opt: Option<u64>,
+) {
+    let key = ConnRpcKey { conn_id, rpc_id: rpc_id.clone() }
+    reg.with { mut st =>
+        if st.in_flight_cancels.get_view(key) is .Some(cur) {
+            if cur == cid {
+                let _ = st.in_flight_cancels.remove(key)
+            }
+        }
+        st.cancels.remove(cid)
+        if aid_opt is .Some(aid) {
+            if st.in_flight_acks.get_view(key) is .Some(cur) {
+                if cur == aid {
+                    let _ = st.in_flight_acks.remove(key)
+                }
+            }
+            st.sinks.close_and_remove(aid)
+        }
+    }
+}
+
+priv fn reg_on_ack(reg: std.sync.Mutex<RpcRegistry>, conn_id: u64, rpc_id: RpcId) {
+    let key = ConnRpcKey { conn_id, rpc_id: rpc_id.clone() }
+    reg.with { st =>
+        if st.in_flight_acks.get_view(key) is .Some(aid) {
+            st.sinks.send(aid)
+        }
+    }
+}
+
+priv fn reg_on_interrupt(reg: std.sync.Mutex<RpcRegistry>, conn_id: u64, rpc_id: RpcId) {
+    let key = ConnRpcKey { conn_id, rpc_id: rpc_id.clone() }
+    reg.with { mut st =>
+        if st.in_flight_cancels.remove(key) is .Some(cid) {
+            st.cancels.cancel_and_remove(cid)
+        }
+        if st.in_flight_acks.remove(key) is .Some(aid) {
+            st.sinks.close_and_remove(aid)
+        }
+    }
+}
+
+priv fn reg_cancel_connection(reg: std.sync.Mutex<RpcRegistry>, conn_id: u64) {
+    reg.with { mut st =>
+        if st.conn_rpcs.remove(conn_id) is .Some(ids) {
+            for rid in ids {
+                let key = ConnRpcKey { conn_id, rpc_id: rid.clone() }
+                if st.in_flight_cancels.remove(key) is .Some(cid) {
+                    st.cancels.cancel_and_remove(cid)
+                }
+                if st.in_flight_acks.remove(key) is .Some(aid) {
+                    st.sinks.close_and_remove(aid)
+                }
+            }
+        }
+    }
+}
+
+priv fn reg_cancel_all(reg: std.sync.Mutex<RpcRegistry>) {
+    reg.with { mut st =>
+        let _ = std.mem.take(mut st.conn_rpcs)
+        let c_entries = std.mem.take(mut st.in_flight_cancels).into_entries()
+        for pair in c_entries {
+            let (_, cid) = pair
+            st.cancels.cancel_and_remove(cid)
+        }
+        let a_entries = std.mem.take(mut st.in_flight_acks).into_entries()
+        for pair in a_entries {
+            let (_, aid) = pair
+            st.sinks.close_and_remove(aid)
+        }
+    }
+}
+
+/// Work item dispatched from the reactor to the bounded MPMC worker pools.
+priv linear enum ServerJob {
+    Effect {
+        conn_id: u64,
+        req: PartialRequest,
+        persisted: bool,
+        rpc_id: RpcId,
+        silent: bool,
+        cancel: std.tasks.CancelSource,
+        cid: u64,
+    },
+    OpenStream {
+        conn_id: u64,
+        req: PartialRequest,
+        rpc_id: RpcId,
+    },
+    Stream {
+        conn_id: u64,
+        req: PartialRequest,
+        rpc_id: RpcId,
+        ack_rx: std.sync.Channel<()>,
+        ack_sink_for_shard: std.sync.Sink<()>,
+        cancel: std.tasks.CancelSource,
+        cid: u64,
+        aid: u64,
+    },
+    Envelope {
+        conn_id: u64,
+        env: Envelope,
+        rpc_id: RpcId,
+        silent: bool,
+    },
+    PersistedNotify {
+        conn_id: u64,
+        req: PartialRequest,
+        rpc_id: RpcId,
+        silent: bool,
+    },
+}
+
+priv fn drop_server_job(move job: ServerJob) {
+    match move job {
+        .Effect { cancel, .. } => std.tasks.CancelSource.close(move cancel)
+        .OpenStream { .. } => ()
+        .Stream { ack_rx, ack_sink_for_shard, cancel, .. } => {
+            std.sync.Channel.release(move ack_rx)
+            std.sync.Sink.release(move ack_sink_for_shard)
+            std.tasks.CancelSource.close(move cancel)
+        }
+        .Envelope { .. } => ()
+        .PersistedNotify { .. } => ()
+    }
+}
+
+/// Shared worker loop servicing `EntityDispatch` RPCs, non-blocking pub/sub opens,
+/// persisted notifications, and pull streams across all TCP connections.
+priv fn run_server_worker(
+    jobs: std.sync.Channel<ServerJob>,
+    stream_jobs: std.sync.Channel<ServerJob>,
+    sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    reg: std.sync.Mutex<RpcRegistry>,
+    out_ch: std.sync.Channel<OutboundFrame>,
+    waker: std.sys.Waker,
+) needs { EntityDispatch, MessageStorage, ClusterTracer, std.sys.Clock } {
+    loop () {
+        let job_res: Result<ServerJob, std.sync.ChannelClosed> = try {
+            .Ok(jobs.recv()?)
+        } catch {
+            e => .Err(e)
+        }
+        match move job_res {
+            .Err(_) => return
+            .Ok(job) => {
+                match move job {
+                    .Effect { conn_id, req, persisted, rpc_id, silent, cancel, cid } => {
+                        let exit_bytes: Vec<u8> = try {
+                            let reply_frame = if persisted {
+                                sharding_dispatch_persisted_effect(sharding, req, move cancel)?
+                            } else {
+                                sharding_dispatch_effect(sharding, req, move cancel)?
+                            }
+                            encode_runner_effect_exit_ok(reply_frame)
+                        } catch {
+                            err => encode_runner_exit_cluster_error(err)
+                        }
+                        reg_unregister(reg, conn_id, rpc_id, cid, .None)
+                        if !silent {
+                            let wire = encode_rpc_message(.Exit {
+                                request_id: rpc_id,
+                                exit: exit_bytes,
+                            })
+                            let _ = out_ch.try_send(OutboundFrame { conn_id, data: move wire })
+                            waker.wake()
+                        }
+                    }
+                    .OpenStream { conn_id, req, rpc_id } => {
+                        let mode_res: Result<Option<StreamMode>, ClusterError> = try {
+                            .Ok(sharding_try_open_pubsub(sharding, req.clone(), conn_id, rpc_id.clone())?)
+                        } catch {
+                            err => .Err(err)
+                        }
+                        match mode_res {
+                            .Ok(.None) => {
+                                // Attached to zero-thread PubSubHub on the reactor! Nothing more to hold.
+                                ()
+                            }
+                            .Ok(.Some(.Pull)) => {
+                                let cancel = std.tasks.CancelSource.new()
+                                let c_worker = cancel.share()
+                                let ack_ch = std.sync.Channel.new<()>(16u64)
+                                let ack_sink_reg = ack_ch.sink()
+                                let ack_sink_shard = std.sync.Sink.share(ack_sink_reg)
+                                let (cid, aid) = reg_register_stream(
+                                    reg,
+                                    conn_id,
+                                    rpc_id.clone(),
+                                    move cancel,
+                                    move ack_sink_reg,
+                                )
+                                let sjob: ServerJob = .Stream {
+                                    conn_id,
+                                    req,
+                                    rpc_id,
+                                    ack_rx: move ack_ch,
+                                    ack_sink_for_shard: move ack_sink_shard,
+                                    cancel: move c_worker,
+                                    cid,
+                                    aid,
+                                }
+                                match stream_jobs.try_send(move sjob) {
+                                    .Ok(()) => ()
+                                    .Err(.Full { item }) | .Err(.Closed { item }) => drop_server_job(move item)
+                                }
+                            }
+                            .Ok(.Some(.Fail { error_body })) => {
+                                let reply_id = sharding_next_snowflake(sharding)
+                                let rf = encode_reply_with_exit_fail(req.request_id, reply_id, error_body)
+                                let cw = encode_rpc_message(.Chunk {
+                                    request_id: rpc_id.clone(),
+                                    values: encode_runner_stream_chunk([rf]),
+                                })
+                                let ew = encode_rpc_message(.Exit {
+                                    request_id: rpc_id,
+                                    exit: encode_runner_void_exit_ok(),
+                                })
+                                let _ = out_ch.try_send(OutboundFrame { conn_id, data: move cw })
+                                let _ = out_ch.try_send(OutboundFrame { conn_id, data: move ew })
+                                waker.wake()
+                            }
+                            .Ok(.Some(.Die { message })) => {
+                                let reply_id = sharding_next_snowflake(sharding)
+                                let rf = encode_reply_with_exit_die(req.request_id, reply_id, message)
+                                let cw = encode_rpc_message(.Chunk {
+                                    request_id: rpc_id.clone(),
+                                    values: encode_runner_stream_chunk([rf]),
+                                })
+                                let ew = encode_rpc_message(.Exit {
+                                    request_id: rpc_id,
+                                    exit: encode_runner_void_exit_ok(),
+                                })
+                                let _ = out_ch.try_send(OutboundFrame { conn_id, data: move cw })
+                                let _ = out_ch.try_send(OutboundFrame { conn_id, data: move ew })
+                                waker.wake()
+                            }
+                            .Ok(.Some(.Subscribe { .. })) => ()
+                            .Err(err) => {
+                                let wire = encode_rpc_message(.Exit {
+                                    request_id: rpc_id,
+                                    exit: encode_runner_exit_cluster_error(err),
+                                })
+                                let _ = out_ch.try_send(OutboundFrame { conn_id, data: move wire })
+                                waker.wake()
+                            }
+                        }
+                    }
+                    .Stream { conn_id, req, rpc_id, ack_rx, ack_sink_for_shard, cancel, cid, aid } => {
+                        let out_copy = out_ch.sink()
+                        let waker_copy = waker.share()
+                        let res: Result<(), ClusterError> = try {
+                            sharding_dispatch_stream(
+                                sharding,
+                                req,
+                                conn_id,
+                                move out_copy,
+                                move waker_copy,
+                                move ack_rx,
+                                move ack_sink_for_shard,
+                                move cancel,
+                                rpc_id.clone(),
+                            )?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err)
+                        }
+                        reg_unregister(reg, conn_id, rpc_id, cid, .Some(aid))
+                        match res {
+                            .Ok(()) => ()
+                            .Err(err) => {
+                                let wire = encode_rpc_message(.Exit {
+                                    request_id: rpc_id,
+                                    exit: encode_runner_exit_cluster_error(err),
+                                })
+                                let _ = out_ch.try_send(OutboundFrame { conn_id, data: move wire })
+                                waker.wake()
+                            }
+                        }
+                    }
+                    .Envelope { conn_id, env, rpc_id, silent } => {
+                        let exit_bytes: Vec<u8> = try {
+                            sharding_dispatch_envelope(sharding, env)?
+                            encode_runner_void_exit_ok()
+                        } catch {
+                            err => encode_runner_exit_cluster_error(err)
+                        }
+                        if !silent {
+                            let wire = encode_rpc_message(.Exit {
+                                request_id: rpc_id,
+                                exit: exit_bytes,
+                            })
+                            let _ = out_ch.try_send(OutboundFrame { conn_id, data: move wire })
+                            waker.wake()
+                        }
+                    }
+                    .PersistedNotify { conn_id, req, rpc_id, silent } => {
+                        let shard_res: Result<(), ClusterError> = try {
+                            sharding_ensure_local_shard(sharding, req.address.clone())?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err)
+                        }
+                        match shard_res {
+                            .Ok(()) => {
+                                if !silent {
+                                    let wire = encode_rpc_message(.Exit {
+                                        request_id: rpc_id,
+                                        exit: encode_runner_void_exit_ok(),
+                                    })
+                                    let _ = out_ch.try_send(OutboundFrame { conn_id, data: move wire })
+                                    waker.wake()
+                                }
+                                sharding_process_persisted_by_id(sharding, req.request_id)
+                            }
+                            .Err(err) => {
+                                if !silent {
+                                    let wire = encode_rpc_message(.Exit {
+                                        request_id: rpc_id,
+                                        exit: encode_runner_exit_cluster_error(err),
+                                    })
+                                    let _ = out_ch.try_send(OutboundFrame { conn_id, data: move wire })
+                                    waker.wake()
+                                }
+                            }
+                        }
+                    }
+                }
+                continue()
+            }
+        }
+    }
+}
+
+/// Per-connection socket + frame parser + non-blocking write queue, owned solely by the reactor loop.
+priv linear struct ReactorConn {
+    conn_id: u64,
+    slot: u64,
+    fd: std.os.Fd,
+    parser: FrameParser,
+    write_buf: std.bytes.Bytes,
+    write_off: u64,
+    want_write: bool,
+    dirty: bool,
+    closing: bool,
+}
+
+priv fn close_reactor_conn(
+    move c: ReactorConn,
+    mut poller: std.sys.Poller,
+    reg: std.sync.Mutex<RpcRegistry>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let ReactorConn { conn_id, fd, .. } = move c
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    reg_cancel_connection(reg, conn_id)
+    pubsub_close_connection(pubsub, conn_id)
+}
+
+/// Appends `data` to `c.write_buf` and tries an immediate non-blocking flush.
+/// Returns `false` if the socket broke and should be closed.
+priv fn reactor_conn_write(
+    mut c: ReactorConn,
+    data: [u8],
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if data.len() > 0u64 {
+        c.write_buf.push_bytes(data)
+    }
+    reactor_conn_flush(mut c, mut poller)
+}
+
+/// Flushes buffered outbound bytes on a non-blocking TCP socket and updates `Poll` `Writable` interest.
+priv fn reactor_conn_flush(
+    mut c: ReactorConn,
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while c.write_off < c.write_buf.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(c.fd, c.write_buf, c.write_off)?)
+        } catch {
+            e => .Err(e)
+        }
+        match step {
+            .Ok(0u64) => return false
+            .Ok(n) => {
+                c.write_off = c.write_off + n
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if !c.want_write {
+                        let interest = std.sys.Interest.of(.Readable).with(.Writable)
+                        let _ = try std.sys.Poll.modify_fd(
+                            mut poller,
+                            c.fd.borrow(),
+                            std.sys.Token { raw: TOKEN_CONN_BASE + c.slot },
+                            interest,
+                        )
+                        c.want_write = true
+                    }
+                    return true
+                }
+                return false
+            }
+        }
+    }
+    c.write_buf.clear()
+    c.write_off = 0u64
+    if c.want_write {
+        let _ = try std.sys.Poll.modify_fd(
+            mut poller,
+            c.fd.borrow(),
+            std.sys.Token { raw: TOKEN_CONN_BASE + c.slot },
+            std.sys.Interest.of(.Readable),
+        )
+        c.want_write = false
+    }
+    true
+}
+
+/// Slab of active `ReactorConn` slots indexed O(1) by `Poll` token (`token - TOKEN_CONN_BASE`).
+priv linear struct ConnSlab {
+    slots: Vec<Option<ReactorConn>>,
+    free: Vec<u64>,
+    id_to_slot: Map<u64, u64>,
+    next_conn_id: u64,
+}
+
+priv fn ConnSlab.new() -> ConnSlab {
+    ConnSlab {
+        slots: Vec.new_linear<Option<ReactorConn>>(),
+        free: [],
+        id_to_slot: Map.new(),
+        next_conn_id: 1u64,
+    }
+}
+
+priv fn ConnSlab.close_all(
+    move slab: ConnSlab,
+    mut poller: std.sys.Poller,
+    reg: std.sync.Mutex<RpcRegistry>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let ConnSlab { slots, .. } = move slab
+    Vec.drain_with(move slots) { move opt =>
+        if move opt is .Some(c) {
+            close_reactor_conn(move c, mut poller, reg, pubsub)
+        }
+    }
+}
+
+priv fn ConnSlab.insert(
+    mut slab: ConnSlab,
+    move fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let conn_id = slab.next_conn_id
+    slab.next_conn_id = conn_id + 1u64
+    let slot = if (try slab.free.pop()).ok() is .Some(idx) {
+        idx
+    } else {
+        let idx = slab.slots.len_linear()
+        slab.slots.push_linear(.None)
+        idx
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOKEN_CONN_BASE + slot },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_ok {
+        std.sys.Net.close_quiet(move fd)
+        slab.free.push(slot)
+        return
+    }
+    let conn = ReactorConn {
+        conn_id,
+        slot,
+        fd: move fd,
+        parser: FrameParser.default(),
+        write_buf: std.bytes.Bytes.with_capacity(4096u64),
+        write_off: 0u64,
+        want_write: false,
+        dirty: false,
+        closing: false,
+    }
+    let prev = std.mem.replace(mut slab.slots[slot], .Some(move conn))
+    if move prev is .Some(old) {
+        let ReactorConn { fd: old_fd, .. } = move old
+        std.sys.Net.close_quiet(move old_fd)
+    }
+    slab.id_to_slot.insert(conn_id, slot)
+}
+
+priv fn ConnSlab.take_slot(mut slab: ConnSlab, slot: u64) -> Option<ReactorConn> {
+    if slot >= slab.slots.len_linear() {
+        return .None
+    }
+    std.mem.replace(mut slab.slots[slot], .None)
+}
+
+priv fn ConnSlab.put_slot(mut slab: ConnSlab, slot: u64, move c: ReactorConn) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut slab.slots[slot], .Some(move c))
+    if move prev is .Some(old) {
+        let ReactorConn { fd: old_fd, .. } = move old
+        std.sys.Net.close_quiet(move old_fd)
+    }
+}
+
+priv fn ConnSlab.free_slot(mut slab: ConnSlab, slot: u64, conn_id: u64) {
+    let _ = slab.id_to_slot.remove(conn_id)
+    slab.free.push(slot)
+}
+
+priv fn flush_ack_batch(
+    mut c: ReactorConn,
+    mut ack_batch: Vec<RpcId>,
+    reg: std.sync.Mutex<RpcRegistry>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+) needs { std.sys.Clock } {
+    if ack_batch.len() == 0u64 {
+        return
+    }
+    let batch = std.mem.replace(mut ack_batch, [])
+    let (coalesced, unhandled) = pubsub_on_ack_batch(pubsub, c.conn_id, batch)
+    if coalesced.len() > 0u64 {
+        c.write_buf.push_bytes(coalesced.view_of())
+    }
+    for uid in unhandled {
+        reg_on_ack(reg, c.conn_id, uid)
+    }
+}
+
+/// Processes readable data + incoming Effect `RpcMessage` frames on one connection.
+/// Coalesces outbound writes and contiguous `Ack` frames per read batch to avoid per-frame syscalls.
+/// Returns `false` if the connection closed or errored and should be torn down.
+priv fn reactor_handle_readable(
+    mut c: ReactorConn,
+    mut rx_buf: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    unary_jobs: std.sync.Channel<ServerJob>,
+    reg: std.sync.Mutex<RpcRegistry>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ack_batch: Vec<RpcId> = []
+    loop () {
+        rx_buf.clear()
+        let n_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(c.fd, mut rx_buf, 65_536u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        match n_res {
+            .Ok(0u64) => {
+                flush_ack_batch(mut c, mut ack_batch, reg, pubsub)
+                if c.write_buf.len() > c.write_off {
+                    let _ = reactor_conn_flush(mut c, mut poller)
+                }
+                return false
+            }
+            .Ok(_) => {
+                let decoded_res: Result<Vec<RpcMessage>, BinaryError> = try {
+                    .Ok(c.parser.feed(rx_buf.view_of())?)
+                } catch {
+                    e => .Err(e)
+                }
+                match decoded_res {
+                    .Err(err) => {
+                        let defect = encode_rpc_message(.Defect {
+                            defect: encode_defect_frame("Binary decode error: $err"),
+                        })
+                        let _ = reactor_conn_write(mut c, defect, mut poller)
+                        return false
+                    }
+                    .Ok(msgs) => {
+                        for msg in msgs {
+                            match msg {
+                                .Ack { request_id } => {
+                                    ack_batch.push(request_id.clone())
+                                }
+                                .Ping => {
+                                    flush_ack_batch(mut c, mut ack_batch, reg, pubsub)
+                                    let pong = encode_rpc_message(.Pong)
+                                    c.write_buf.push_bytes(pong.view_of())
+                                }
+                                .Pong => ()
+                                .Eof => {
+                                    flush_ack_batch(mut c, mut ack_batch, reg, pubsub)
+                                    if c.write_buf.len() > c.write_off {
+                                        let _ = reactor_conn_flush(mut c, mut poller)
+                                    }
+                                    return false
+                                }
+                                .Interrupt { request_id } => {
+                                    flush_ack_batch(mut c, mut ack_batch, reg, pubsub)
+                                    if pubsub_on_interrupt(pubsub, c.conn_id, request_id.clone()) is .Some((cw, ew)) {
+                                        c.write_buf.push_bytes(cw.view_of())
+                                        c.write_buf.push_bytes(ew.view_of())
+                                    } else {
+                                        reg_on_interrupt(reg, c.conn_id, request_id)
+                                    }
+                                }
+                                .Request { id, tag, payload, is_notification, discard, .. } => {
+                                    flush_ack_batch(mut c, mut ack_batch, reg, pubsub)
+                                    if discard && !is_notification {
+                                        let ack_wire = encode_rpc_message(.Exit {
+                                            request_id: id.clone(),
+                                            exit: encode_runner_void_exit_ok(),
+                                        })
+                                        c.write_buf.push_bytes(ack_wire.view_of())
+                                    }
+                                    let silent = is_notification || discard
+                                    let rpc_res: Result<RunnerRpcRequest, BinaryError> = try {
+                                        .Ok(decode_runner_rpc_request(tag, payload)?)
+                                    } catch {
+                                        e => .Err(e)
+                                    }
+                                    match rpc_res {
+                                        .Err(err) => {
+                                            if !silent {
+                                                let defect = encode_rpc_message(.Defect {
+                                                    defect: encode_defect_frame("Invalid runner RPC ($tag): $err"),
+                                                })
+                                                c.write_buf.push_bytes(defect.view_of())
+                                            }
+                                        }
+                                        .Ok(.Ping) => {
+                                            if !silent {
+                                                let wire = encode_rpc_message(.Exit {
+                                                    request_id: id.clone(),
+                                                    exit: encode_runner_void_exit_ok(),
+                                                })
+                                                c.write_buf.push_bytes(wire.view_of())
+                                            }
+                                        }
+                                        .Ok(.Effect { request, persisted }) => {
+                                            let cancel = std.tasks.CancelSource.new()
+                                            let c_worker = cancel.share()
+                                            let cid = reg_register_cancel(reg, c.conn_id, id.clone(), move cancel)
+                                            let job: ServerJob = .Effect {
+                                                conn_id: c.conn_id,
+                                                req: request.clone(),
+                                                persisted,
+                                                rpc_id: id.clone(),
+                                                silent,
+                                                cancel: move c_worker,
+                                                cid,
+                                            }
+                                            match unary_jobs.try_send(move job) {
+                                                .Ok(()) => ()
+                                                .Err(.Full { item }) | .Err(.Closed { item }) => drop_server_job(move item)
+                                            }
+                                        }
+                                        .Ok(.Stream { request, .. }) => {
+                                            // Route through fast unary pool to check `open_stream`:
+                                            // `Subscribe` attaches directly to PubSubHub (0 threads held),
+                                            // while `Pull` hands off to the dedicated `stream_jobs` pool.
+                                            let job: ServerJob = .OpenStream {
+                                                conn_id: c.conn_id,
+                                                req: request.clone(),
+                                                rpc_id: id.clone(),
+                                            }
+                                            match unary_jobs.try_send(move job) {
+                                                .Ok(()) => ()
+                                                .Err(.Full { item }) | .Err(.Closed { item }) => drop_server_job(move item)
+                                            }
+                                        }
+                                        .Ok(.Notify { envelope, persisted }) => {
+                                            let job: ServerJob = match envelope {
+                                                .Request(req) if persisted => .PersistedNotify {
+                                                    conn_id: c.conn_id,
+                                                    req: req.clone(),
+                                                    rpc_id: id.clone(),
+                                                    silent,
+                                                }
+                                                other => .Envelope {
+                                                    conn_id: c.conn_id,
+                                                    env: other.clone(),
+                                                    rpc_id: id.clone(),
+                                                    silent,
+                                                }
+                                            }
+                                            match unary_jobs.try_send(move job) {
+                                                .Ok(()) => ()
+                                                .Err(.Full { item }) | .Err(.Closed { item }) => drop_server_job(move item)
+                                            }
+                                        }
+                                        .Ok(.Envelope { envelope, .. }) => {
+                                            let job: ServerJob = .Envelope {
+                                                conn_id: c.conn_id,
+                                                env: envelope.clone(),
+                                                rpc_id: id.clone(),
+                                                silent,
+                                            }
+                                            match unary_jobs.try_send(move job) {
+                                                .Ok(()) => ()
+                                                .Err(.Full { item }) | .Err(.Closed { item }) => drop_server_job(move item)
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => ()
+                            }
+                        }
+                        flush_ack_batch(mut c, mut ack_batch, reg, pubsub)
+                        if c.write_buf.len() - c.write_off >= 65_536u64 {
+                            if !reactor_conn_flush(mut c, mut poller) {
+                                return false
+                            }
+                        }
+                    }
+                }
+                continue()
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    flush_ack_batch(mut c, mut ack_batch, reg, pubsub)
+                    if c.write_buf.len() > c.write_off {
+                        if !reactor_conn_flush(mut c, mut poller) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                return false
+            }
+        }
+    }
+}
+
+/// Drains all ready worker replies from `out_ch`, coalescing bytes per connection before flushing once.
+priv fn reactor_drain_outbound(
+    out_ch: std.sync.Channel<OutboundFrame>,
+    mut slab: ConnSlab,
+    mut poller: std.sys.Poller,
+    reg: std.sync.Mutex<RpcRegistry>,
+    pubsub: std.sync.Shared<std.sync.Mutex<PubSubHubInner>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let dirty_slots: Vec<u64> = []
+    loop () {
+        match out_ch.try_recv() {
+            .Ok(frame) => {
+                if frame.data.len() > 0u64 {
+                    if slab.id_to_slot.lookup(frame.conn_id) is .Some(slot) {
+                        if slab.take_slot(slot) is .Some(c) {
+                            if c.conn_id == frame.conn_id {
+                                c.write_buf.push_bytes(frame.data.view_of())
+                                if !c.dirty {
+                                    c.dirty = true
+                                    dirty_slots.push(slot)
+                                }
+                            }
+                            slab.put_slot(slot, move c)
+                        }
+                    }
+                }
+                continue()
+            }
+            .Err(_) => break
+        }
+    }
+    for slot in dirty_slots {
+        if slab.take_slot(slot) is .Some(c) {
+            c.dirty = false
+            let ok = reactor_conn_flush(mut c, mut poller)
+            if ok {
+                slab.put_slot(slot, move c)
+            } else {
+                let cid = c.conn_id
+                close_reactor_conn(move c, mut poller, reg, pubsub)
+                slab.free_slot(slot, cid)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// RunnerServer (Effect Cluster TCP server speaking SchemaBinary)
+// ============================================================================
+
+/// Bound TCP cluster runner server speaking Effect Cluster's exact `SchemaBinary` protocol.
+pub linear struct RunnerServer {
+    listener: std.os.Fd,
+    pub port: u16,
+    sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    cancel: std.tasks.CancelSource,
+}
+
+/// Binds a TCP listener (port `0` picks an ephemeral port) and creates a `RunnerServer`.
+pub fn RunnerServer.bind(
+    host: str,
+    port: i32,
+    move sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+) -> RunnerServer needs { std.sys.Net } fails { ServerError } {
+    let addr = try { parse_socket_addr(host, port)? } catch {
+        e => {
+            sharding_release(move sharding)
+            fail e
+        }
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024i32 })?
+    } catch {
+        e => {
+            sharding_release(move sharding)
+            fail io_err(e)
+        }
+    }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            sharding_release(move sharding)
+            fail io_err(e)
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    if port == 0i32 {
+        sharding_set_port(sharding, bound_port.to_i32())
+    }
+    RunnerServer {
+        listener: move listener,
+        port: bound_port,
+        sharding: move sharding,
+        cancel: std.tasks.CancelSource.new(),
+    }
+}
+
+/// Returns a shareable `CancelSource` handle whose `.cancel()` stops the server cleanly.
+pub fn RunnerServer.shutdown_handle(srv: RunnerServer) -> std.tasks.CancelSource {
+    srv.cancel.share()
+}
+
+/// Releases an unstarted `RunnerServer` (closing its listener socket and releasing sharding).
+pub fn RunnerServer.drop_unstarted(move srv: RunnerServer) needs { std.sys.Net } {
+    let RunnerServer { listener, sharding, cancel, .. } = move srv
+    std.sys.Net.close_quiet(move listener)
+    sharding_release(move sharding)
+    std.tasks.CancelSource.close(move cancel)
+}
+
+/// Runs the runner server (single-`Poll` kqueue/epoll reactor + bounded worker pools +
+/// non-blocking `PubSubHub` + background `Sharding` maintenance) until cancelled, then performs graceful shard handoff.
+pub fn RunnerServer.serve(
+    move srv: RunnerServer,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    RunnerStorage,
+    MessageStorage,
+    ClusterTracer,
+    EntityDispatch,
+} fails { ServerError, StorageError } {
+    let RunnerServer { listener, sharding, cancel, .. } = move srv
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.tasks.CancelSource.close(move cancel)
+
+    let wake_opt = sharding_take_wakeup_rx(sharding)
+    let poller = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(
+            mut p,
+            listener.borrow(),
+            std.sys.Token { raw: TOKEN_LISTENER },
+            std.sys.Interest.of(.Readable),
+        )?
+        p
+    } catch {
+        e => {
+            match move wake_opt {
+                .Some(ch) => std.sync.Channel.release(move ch)
+                .None => ()
+            }
+            sharding_release(move sharding)
+            fail io_err(e)
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let waker = try {
+        poller.waker(std.sys.Token { raw: TOKEN_WAKER })?
+    } catch {
+        e => {
+            match move wake_opt {
+                .Some(ch) => std.sync.Channel.release(move ch)
+                .None => ()
+            }
+            sharding_release(move sharding)
+            fail io_err(e)
+        }
+    }
+    defer std.sys.Waker.release(move waker)
+
+    let start_res: Result<(), StorageError> = try {
+        sharding_start(sharding)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match start_res {
+        .Ok(()) => ()
+        .Err(err) => {
+            match move wake_opt {
+                .Some(ch) => std.sync.Channel.release(move ch)
+                .None => ()
+            }
+            sharding_release(move sharding)
+            fail err
+        }
+    }
+
+    // Separate unary/control jobs (`Effect`, `OpenStream`, `PersistedNotify`, `Envelope`) from
+    // long-lived pull `Stream` workers so saturated streams can never head-of-line block control RPCs.
+    let unary_jobs = std.sync.Channel.new<ServerJob>(4096u64)
+    let stream_jobs = std.sync.Channel.new<ServerJob>(4096u64)
+    let out_ch = std.sync.Channel.new<OutboundFrame>(16_384u64)
+    // Keep one Sink alive for the server's lifetime so releasing per-stream sinks never closes `out_ch`.
+    let out_keepalive = out_ch.sink()
+    let pubsub = sharding_pubsub_hub(sharding)
+    pubsub_attach_reactor(pubsub, out_ch.sink(), waker.share())
+    let reg = std.sync.Mutex.new(RpcRegistry {
+        sinks: SinkSlab.new(),
+        cancels: CancelSlab.new(),
+        in_flight_cancels: Map.new(),
+        in_flight_acks: Map.new(),
+        conn_rpcs: Map.new(),
+    })
+    let maint_ch = std.sync.Channel.new<std.sync.Channel<()>>(1u64)
+    match move wake_opt {
+        .Some(rx) => {
+            match maint_ch.try_send(move rx) {
+                .Ok(()) => ()
+                .Err(.Full { item }) | .Err(.Closed { item }) => std.sync.Channel.release(move item)
+            }
+        }
+        .None => ()
+    }
+    std.sync.Channel.close(maint_ch)
+
+    let slab = ConnSlab.new()
+
+    scope {
+        let maint_task = fork {
+            let rx_res: Result<std.sync.Channel<()>, std.sync.ChannelClosed> = try {
+                .Ok(maint_ch.recv()?)
+            } catch {
+                e => .Err(e)
+            }
+            if move rx_res is .Ok(wake_rx) {
+                sharding_run_maintenance(sharding, move wake_rx)
+            }
+        }
+        // Dedicated unary/control workers (6 to saturate pooled PG storage) + 6 pull-stream workers.
+        let u0 = fork { run_server_worker(unary_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let u1 = fork { run_server_worker(unary_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let u2 = fork { run_server_worker(unary_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let u3 = fork { run_server_worker(unary_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let u4 = fork { run_server_worker(unary_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let u5 = fork { run_server_worker(unary_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let s0 = fork { run_server_worker(stream_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let s1 = fork { run_server_worker(stream_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let s2 = fork { run_server_worker(stream_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let s3 = fork { run_server_worker(stream_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let s4 = fork { run_server_worker(stream_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+        let s5 = fork { run_server_worker(stream_jobs, stream_jobs, sharding, reg, out_ch, waker) }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+        let rx_buf = std.bytes.Bytes.with_capacity(16_384u64)
+
+        loop () {
+            if cancel.is_cancelled() {
+                break
+            }
+            reactor_drain_outbound(out_ch, mut slab, mut poller, reg, pubsub)
+            let n = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64))?
+            } catch {
+                _ => break
+            }
+            reactor_drain_outbound(out_ch, mut slab, mut poller, reg, pubsub)
+            if n == 0u64 {
+                continue()
+            }
+            let i = 0u64
+            while i < n {
+                let ev = events[i]
+                i = i + 1u64
+                let raw = ev.token.raw
+                if raw == TOKEN_LISTENER {
+                    loop () {
+                        let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match move acc {
+                            .Ok(client_fd) => {
+                                slab.insert(move client_fd, mut poller)
+                                continue()
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                } else if raw == TOKEN_WAKER {
+                    reactor_drain_outbound(out_ch, mut slab, mut poller, reg, pubsub)
+                } else if raw >= TOKEN_CONN_BASE {
+                    let slot = raw - TOKEN_CONN_BASE
+                    if slab.take_slot(slot) is .Some(c) {
+                        let alive = true
+                        if ev.error {
+                            alive = false
+                        }
+                        if alive && ev.writable {
+                            if !reactor_conn_flush(mut c, mut poller) {
+                                alive = false
+                            }
+                        }
+                        if alive && (ev.readable || ev.hangup) {
+                            if !reactor_handle_readable(mut c, mut rx_buf, mut poller, unary_jobs, reg, pubsub) {
+                                alive = false
+                            }
+                        }
+                        if alive {
+                            slab.put_slot(slot, move c)
+                        } else {
+                            let cid = c.conn_id
+                            close_reactor_conn(move c, mut poller, reg, pubsub)
+                            slab.free_slot(slot, cid)
+                        }
+                    }
+                }
+            }
+            continue()
+        }
+
+        // Graceful shutdown: stop accepting, interrupt shards & release Postgres locks (#12488/#12490),
+        // cancel in-flight RPCs, drain worker pools, and close all client sockets.
+        sharding_shutdown(sharding)
+        pubsub_detach_reactor(pubsub)
+        reg_cancel_all(reg)
+        std.sync.Channel.close(unary_jobs)
+        std.sync.Channel.close(stream_jobs)
+        std.tasks.Task.join_ok(move u0)
+        std.tasks.Task.join_ok(move u1)
+        std.tasks.Task.join_ok(move u2)
+        std.tasks.Task.join_ok(move u3)
+        std.tasks.Task.join_ok(move u4)
+        std.tasks.Task.join_ok(move u5)
+        std.tasks.Task.join_ok(move s0)
+        std.tasks.Task.join_ok(move s1)
+        std.tasks.Task.join_ok(move s2)
+        std.tasks.Task.join_ok(move s3)
+        std.tasks.Task.join_ok(move s4)
+        std.tasks.Task.join_ok(move s5)
+        std.tasks.Task.join_ok(move maint_task)
+    }
+
+    ConnSlab.close_all(move slab, mut poller, reg, pubsub)
+    pubsub_hub_release(move pubsub)
+    std.sync.Channel.close_drain(move unary_jobs) { move j => drop_server_job(move j) }
+    std.sync.Channel.close_drain(move stream_jobs) { move j => drop_server_job(move j) }
+    std.sync.Sink.release(move out_keepalive)
+    std.sync.Channel.release(move out_ch)
+    std.sync.Channel.close_drain(move maint_ch) { move ch => std.sync.Channel.release(move ch) }
+    release_rpc_registry(std.sync.Mutex.into_inner(move reg))
+    sharding_release(move sharding)
+}
+
+// ============================================================================
+// Outbound TCP RunnerClient (speaks Effect Cluster SchemaBinary to TS or Blood!)
+// ============================================================================
+
+/// Outbound TCP client speaking Effect Cluster's exact `SchemaBinary` protocol.
+pub linear struct RunnerClient {
+    fd: std.os.Fd,
+    parser: FrameParser,
+    pending: Vec<RpcMessage>,
+    pending_head: u64,
+    next_id: i64,
+}
+
+pub fn RunnerClient.connect(
+    addr: RunnerAddress,
+) -> RunnerClient needs { std.sys.Net } fails { ServerError } {
+    let sock = parse_socket_addr(addr.host, addr.port)?
+    let fd = try { std.sys.Net.connect(sock, .None)? } catch { e => fail io_err(e) }
+    RunnerClient {
+        fd: move fd,
+        parser: FrameParser.default(),
+        pending: [],
+        pending_head: 0u64,
+        next_id: 1i64,
+    }
+}
+
+pub fn RunnerClient.close(move c: RunnerClient) needs { std.sys.Net } {
+    let RunnerClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn client_read_msg(mut c: RunnerClient) -> RpcMessage needs { std.sys.Net } fails { ServerError } {
+    if c.pending_head < c.pending.len() {
+        let msg = c.pending[c.pending_head].clone()
+        c.pending_head = c.pending_head + 1u64
+        if c.pending_head >= c.pending.len() {
+            c.pending.clear()
+            c.pending_head = 0u64
+        }
+        return msg
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop () {
+        rx.clear()
+        let n = try { std.sys.Net.recv_upto(c.fd, mut rx, 65_536u64)? } catch { e => fail io_err(e) }
+        if n == 0u64 {
+            fail .Closed
+        }
+        let msgs = try { c.parser.feed(rx.view_of())? } catch { e => fail .Protocol { error: e } }
+        if msgs.len() > 0u64 {
+            let first = msgs[0].clone()
+            let i = 1u64
+            while i < msgs.len() {
+                c.pending.push(msgs[i].clone())
+                i = i + 1u64
+            }
+            c.pending_head = 0u64
+            return first
+        }
+        continue()
+    }
+}
+
+/// Reads the next framed `RpcMessage` from the TCP connection.
+pub fn RunnerClient.read_message(mut c: RunnerClient) -> RpcMessage needs { std.sys.Net } fails { ServerError } {
+    client_read_msg(mut c)?
+}
+
+/// Sends a transport-level `RpcMessage.Ping` and waits for `RpcMessage.Pong`.
+pub fn RunnerClient.transport_ping(mut c: RunnerClient) needs { std.sys.Net } fails { ServerError } {
+    let wire = encode_rpc_message(.Ping)
+    try { std.sys.Net.send(c.fd, wire)? } catch { e => fail io_err(e) }
+    let reply = client_read_msg(mut c)?
+    if reply != .Pong {
+        fail .Protocol { error: .InvalidValue { expected: "Pong" } }
+    }
+}
+
+/// Sends a `Runners.Rpcs.Ping` RPC and waits for its `Exit(void)`.
+pub fn RunnerClient.ping(mut c: RunnerClient) needs { std.sys.Net } fails { ServerError } {
+    let id = c.next_id
+    c.next_id = id + 1i64
+    let wire = encode_rpc_message(.Request {
+        id: .Num(id),
+        tag: "Ping",
+        payload: encode_runner_rpc_payload(.Ping),
+        headers: [],
+        is_notification: false,
+        discard: false,
+        trace_id: .None,
+        span_id: .None,
+        sampled: .None,
+    })
+    try { std.sys.Net.send(c.fd, wire)? } catch { e => fail io_err(e) }
+    let reply = client_read_msg(mut c)?
+    match reply {
+        .Exit { .. } => ()
+        _ => fail .Protocol { error: .InvalidValue { expected: "Ping Exit" } }
+    }
+}
+
+/// Sends a `Runners.Rpcs.Effect` RPC with optional W3C trace fields and returns the encoded `Reply` frame bytes.
+pub fn RunnerClient.send_effect_traced(
+    mut c: RunnerClient,
+    req: PartialRequest,
+    persisted: bool,
+    trace_id: Option<str>,
+    span_id: Option<str>,
+    sampled: Option<bool>,
+) -> Vec<u8> needs { std.sys.Net } fails { ServerError } {
+    let id = c.next_id
+    c.next_id = id + 1i64
+    let wire = encode_rpc_message(.Request {
+        id: .Num(id),
+        tag: "Effect",
+        payload: encode_runner_rpc_payload(.Effect { request: req.clone(), persisted }),
+        headers: [],
+        is_notification: false,
+        discard: false,
+        trace_id: trace_id.clone(),
+        span_id: span_id.clone(),
+        sampled,
+    })
+    try { std.sys.Net.send(c.fd, wire)? } catch { e => fail io_err(e) }
+    let reply = client_read_msg(mut c)?
+    match reply {
+        .Exit { exit, .. } => {
+            let res = try { decode_runner_effect_exit(exit)? } catch { e => fail .Protocol { error: e } }
+            match res {
+                .Ok(reply_bytes) => reply_bytes
+                .Err(ce) => fail .Cluster { error: ce }
+            }
+        }
+        _ => fail .Protocol { error: .InvalidValue { expected: "Effect Exit" } }
+    }
+}
+
+/// Sends a `Runners.Rpcs.Effect` RPC and returns the encoded `Reply` frame bytes (or fails `ClusterError`).
+pub fn RunnerClient.send_effect(
+    mut c: RunnerClient,
+    req: PartialRequest,
+    persisted: bool,
+) -> Vec<u8> needs { std.sys.Net } fails { ServerError } {
+    c.send_effect_traced(req, persisted, .None, .None, .None)?
+}
+
+/// Sends a `Runners.Rpcs.Stream` request with optional W3C trace fields and returns the `RpcId` used.
+pub fn RunnerClient.start_stream_traced(
+    mut c: RunnerClient,
+    req: PartialRequest,
+    persisted: bool,
+    trace_id: Option<str>,
+    span_id: Option<str>,
+    sampled: Option<bool>,
+) -> RpcId needs { std.sys.Net } fails { ServerError } {
+    let id = c.next_id
+    c.next_id = id + 1i64
+    let rpc_id: RpcId = .Num(id)
+    let wire = encode_rpc_message(.Request {
+        id: rpc_id.clone(),
+        tag: "Stream",
+        payload: encode_runner_rpc_payload(.Stream { request: req.clone(), persisted }),
+        headers: [],
+        is_notification: false,
+        discard: false,
+        trace_id: trace_id.clone(),
+        span_id: span_id.clone(),
+        sampled,
+    })
+    try { std.sys.Net.send(c.fd, wire)? } catch { e => fail io_err(e) }
+    rpc_id
+}
+
+/// Sends a `Runners.Rpcs.Stream` request and returns the `RpcId` used (call `read_message`,
+/// `send_ack`, and `send_interrupt` to drive the stream).
+pub fn RunnerClient.start_stream(
+    mut c: RunnerClient,
+    req: PartialRequest,
+    persisted: bool,
+) -> RpcId needs { std.sys.Net } fails { ServerError } {
+    c.start_stream_traced(req, persisted, .None, .None, .None)?
+}
+
+/// Sends an `RpcMessage.Ack` for an active streaming request.
+pub fn RunnerClient.send_ack(mut c: RunnerClient, rpc_id: RpcId) needs { std.sys.Net } fails { ServerError } {
+    let wire = encode_rpc_message(.Ack { request_id: rpc_id.clone() })
+    try { std.sys.Net.send(c.fd, wire)? } catch { e => fail io_err(e) }
+}
+
+/// Sends an `RpcMessage.Interrupt` to cancel an in-flight RPC or stream.
+pub fn RunnerClient.send_interrupt(mut c: RunnerClient, rpc_id: RpcId) needs { std.sys.Net } fails { ServerError } {
+    let wire = encode_rpc_message(.Interrupt { request_id: rpc_id.clone() })
+    try { std.sys.Net.send(c.fd, wire)? } catch { e => fail io_err(e) }
+}
+
+// ============================================================================
+// End-to-End Loopback TCP Test (RunnerServer <-> RunnerClient over real TCP!)
+// ============================================================================
+
+priv layer TcpTestEntities: EntityDispatch needs { std.sys.Clock, std.tasks.Tasks } {
+    fn handle_effect(req: PartialRequest, _cancel: std.tasks.CancelToken) -> EntityEffectOutcome {
+        if req.tag == "Echo" {
+            .Success { body: req.payload.clone() }
+        } else {
+            .Die { message: "unknown tag ${req.tag}" }
+        }
+    }
+    fn open_stream(req: PartialRequest) -> StreamMode {
+        if req.tag == "Sub" {
+            .Subscribe {
+                topic: "t1",
+                initial_elements: [[0x69u8, 0x6eu8]],
+                inline_elements: false,
+                latest_only: false,
+            }
+        } else {
+            .Pull
+        }
+    }
+    fn handle_stream(req: PartialRequest, mut sink: StreamReplySink, cancel: std.tasks.CancelToken) -> EntityStreamOutcome {
+        if req.tag == "Count" {
+            let i: i32 = 0i32
+            while i < 3i32 {
+                if cancel.is_cancelled() {
+                    return .Interrupt
+                }
+                let ok = sink.emit_chunk([[i.to_u8()]], true)
+                if !ok {
+                    return .Interrupt
+                }
+                i = i + 1i32
+            }
+            return .Done
+        }
+        if req.tag == "Infinite" {
+            let i: i32 = 0i32
+            while i < 1000i32 {
+                if cancel.is_cancelled() {
+                    return .Interrupt
+                }
+                let ok = sink.emit_chunk([[i.to_u8()]], true)
+                if !ok {
+                    return .Interrupt
+                }
+                i = i + 1i32
+            }
+            return .Done
+        }
+        .Die { message: "unknown stream ${req.tag}" }
+    }
+    fn handle_persisted(_msg: PersistedMessage) -> PersistedOutcome {
+        PersistedOutcome { exit_json: json_exit_void(), binary: .Success { body: [] } }
+    }
+    fn handle_notify(_env: Envelope) {}
+    fn on_entity_shutdown(_addr: EntityAddress) {}
+}
+
+priv fn serve_from_channel(
+    ch: std.sync.Channel<RunnerServer>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    RunnerStorage,
+    MessageStorage,
+    ClusterTracer,
+    EntityDispatch,
+} {
+    let srv_res: Result<RunnerServer, std.sync.ChannelClosed> = try {
+        .Ok(ch.recv()?)
+    } catch {
+        e => .Err(e)
+    }
+    if move srv_res is .Ok(srv) {
+        let _ = try { srv.serve()? } catch { _ => () }
+    }
+}
+
+priv fn pick_ephemeral_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let probe = std.sys.Net.listen(
+        .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 },
+    )?
+    defer std.sys.Net.close_quiet(move probe)
+    std.sys.Net.local_port(probe)?
+}
+
+priv fn drain_srv_ch(move ch: std.sync.Channel<RunnerServer>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        let RunnerServer { listener, sharding: sh, cancel, .. } = move item
+        std.sys.Net.close_quiet(move listener)
+        sharding_release(move sh)
+        std.tasks.CancelSource.close(move cancel)
+    }
+}
+
+test "RunnerServer and RunnerClient exchange Effect SchemaBinary frames over live localhost TCP" {
+    let mem = MemoryStorage.new(35i64)
+    let mem_inner = mem.share_inner()
+    defer MemoryStorage.release(move mem)
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+        MemoryRunnerStorage(move mem_inner),
+        MessageStorage.Null,
+        ClusterTracer.Null,
+        TcpTestEntities,
+    } {
+        let port = pick_ephemeral_port()?
+        let addr = RunnerAddress { host: "127.0.0.1", port: port.to_i32() }
+        let cfg = ShardingConfig {
+            address: addr.clone(),
+            groups: ["blood"],
+            shards_per_group: 8i32,
+        }
+        let sharding = sharding_new(move cfg)
+        let srv = RunnerServer.bind("127.0.0.1", port.to_i32(), move sharding)?
+        let stop = srv.shutdown_handle()
+        defer {
+            stop.cancel()
+            std.tasks.CancelSource.close(move stop)
+        }
+
+        let srv_ch = std.sync.Channel.new<RunnerServer>(1u64)
+        defer drain_srv_ch(move srv_ch)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let RunnerServer { listener, sharding: sh, cancel, .. } = move item
+                std.sys.Net.close_quiet(move listener)
+                sharding_release(move sh)
+                std.tasks.CancelSource.close(move cancel)
+            }
+        }
+        std.sync.Channel.close(srv_ch)
+
+        scope {
+            let srv_task = fork {
+                serve_from_channel(srv_ch)
+            }
+            defer {
+                stop.cancel()
+                std.tasks.Task.join_ok(move srv_task)
+            }
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            let client = RunnerClient.connect(addr.clone())?
+            defer RunnerClient.close(move client)
+
+            // 1. Transport Ping -> Pong
+            client.transport_ping()?
+            // 2. Runners.Rpcs.Ping -> Exit(void)
+            client.ping()?
+            // 3. Runners.Rpcs.Effect to owned shard -> Reply.WithExit
+            let ok_req = PartialRequest {
+                request_id: 5001i64,
+                address: EntityAddress {
+                    shard_id: ShardId { group: "blood", id: 1i32 },
+                    entity_type: "Echo",
+                    entity_id: "item-1",
+                },
+                tag: "Echo",
+                payload: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+                headers: [],
+                trace_id: .None,
+                span_id: .None,
+                sampled: .None,
+            }
+            let reply_bytes = client.send_effect(ok_req, false)?
+            assert reply_bytes.len() > 10u64
+
+            // 4. Runners.Rpcs.Effect to unowned shard group -> ClusterError.EntityNotAssignedToRunner
+            let unowned_req = PartialRequest {
+                request_id: 5002i64,
+                address: EntityAddress {
+                    shard_id: ShardId { group: "other", id: 1i32 },
+                    entity_type: "Echo",
+                    entity_id: "item-2",
+                },
+                tag: "Echo",
+                payload: [],
+                headers: [],
+                trace_id: .None,
+                span_id: .None,
+                sampled: .None,
+            }
+            let unowned_res: Result<Vec<u8>, ServerError> = try {
+                .Ok(client.send_effect(unowned_req, false)?)
+            } catch {
+                e => .Err(e)
+            }
+            match unowned_res {
+                .Err(.Cluster { error: .EntityNotAssignedToRunner { .. } }) => ()
+                _ => assert false
+            }
+
+            // 5. Runners.Rpcs.Stream with Ack backpressure -> 3 data chunks + terminal WithExit chunk + Exit
+            let stream_req = PartialRequest {
+                request_id: 5003i64,
+                address: EntityAddress {
+                    shard_id: ShardId { group: "blood", id: 2i32 },
+                    entity_type: "Counter",
+                    entity_id: "c-1",
+                },
+                tag: "Count",
+                payload: [],
+                headers: [],
+                trace_id: .None,
+                span_id: .None,
+                sampled: .None,
+            }
+            let s_id = client.start_stream(stream_req, false)?
+            let chunk_count = 0u64
+            loop () {
+                let m = client.read_message()?
+                match m {
+                    .Chunk { request_id, .. } => {
+                        assert request_id == s_id
+                        chunk_count = chunk_count + 1u64
+                        client.send_ack(s_id.clone())?
+                        continue()
+                    }
+                    .Exit { request_id, .. } => {
+                        assert request_id == s_id
+                        break
+                    }
+                    _ => assert false
+                }
+            }
+            // 3 emitted data chunks + 1 terminal Reply.WithExit chunk = 4 chunks.
+            assert chunk_count == 4u64
+
+            // 6. Runners.Rpcs.Stream + mid-stream Interrupt wakes handler and ends cleanly
+            let inf_req = PartialRequest {
+                request_id: 5004i64,
+                address: EntityAddress {
+                    shard_id: ShardId { group: "blood", id: 3i32 },
+                    entity_type: "Counter",
+                    entity_id: "c-2",
+                },
+                tag: "Infinite",
+                payload: [],
+                headers: [],
+                trace_id: .None,
+                span_id: .None,
+                sampled: .None,
+            }
+            let inf_id = client.start_stream(inf_req, false)?
+            let first = client.read_message()?
+            match first {
+                .Chunk { request_id, .. } => assert request_id == inf_id
+                _ => assert false
+            }
+            client.send_interrupt(inf_id.clone())?
+            let saw_exit = false
+            let tries = 0u64
+            while !saw_exit && tries < 8u64 {
+                let m = client.read_message()?
+                match m {
+                    .Chunk { .. } => ()
+                    .Exit { request_id, .. } => {
+                        assert request_id == inf_id
+                        saw_exit = true
+                    }
+                    _ => assert false
+                }
+                tries = tries + 1u64
+            }
+            assert saw_exit
+
+            // 7. Abrupt peer disconnect mid-stream (SIGPIPE / EPOLLHUP resilience on Linux & macOS)
+            {
+                let doomed = RunnerClient.connect(addr.clone())?
+                defer RunnerClient.close(move doomed)
+                let doomed_req = PartialRequest {
+                    request_id: 5005i64,
+                    address: EntityAddress {
+                        shard_id: ShardId { group: "blood", id: 4i32 },
+                        entity_type: "Counter",
+                        entity_id: "c-doomed",
+                    },
+                    tag: "Infinite",
+                    payload: [],
+                    headers: [],
+                    trace_id: .None,
+                    span_id: .None,
+                    sampled: .None,
+                }
+                let _ = doomed.start_stream(doomed_req, false)?
+            }
+            std.sys.Clock.sleep(std.time.millis(30i64))
+            // Healthy sibling client still gets clean RPC replies after peer drop!
+            let post_drop = client.send_effect_traced(
+                PartialRequest {
+                    request_id: 5006i64,
+                    address: EntityAddress {
+                        shard_id: ShardId { group: "blood", id: 1i32 },
+                        entity_type: "Echo",
+                        entity_id: "item-post-drop",
+                    },
+                    tag: "Echo",
+                    payload: [0x42u8],
+                    headers: [],
+                    trace_id: .None,
+                    span_id: .None,
+                    sampled: .None,
+                },
+                false,
+                .Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+                .Some("00f067aa0ba902b7"),
+                .Some(true),
+            )?
+            assert post_drop.len() > 10u64
+        }
+    }
+}

@@ -1,0 +1,362 @@
+namespace blood_cluster
+
+/// Lightweight HTTP/1.1 Kubernetes admin probe + Prometheus metrics server.
+///
+/// Serves standard Kubernetes liveness, readiness, and Prometheus metrics endpoints:
+/// - `GET /api/admin/healthz` -> `200 OK` JSON liveness response
+/// - `GET /api/admin/readyz`  -> `200 OK` once `sharding_is_started` && shards acquired (or 0 configured), else `503`
+/// - `GET /api/admin/metrics` -> Prometheus text exposition (sharding + OTel batch export counters)
+pub linear struct AdminServer {
+    listener: std.os.Fd,
+    pub port: u16,
+    name: str,
+    group: str,
+    sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    tracer: Option<std.sync.Shared<std.sync.Mutex<OtelTracerInner>>>,
+    cancel: std.tasks.CancelSource,
+}
+
+/// Binds an `AdminServer` on `bind_host:port` (port `0` selects an ephemeral port).
+pub fn AdminServer.bind(
+    bind_host: str,
+    port: i32,
+    name: str,
+    group: str,
+    move sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    move tracer: Option<std.sync.Shared<std.sync.Mutex<OtelTracerInner>>>,
+) -> AdminServer needs { std.sys.Net } fails { ServerError } {
+    let addr = try { parse_socket_addr(bind_host, port)? } catch {
+        e => {
+            sharding_release(move sharding)
+            if move tracer is .Some(t) {
+                otel_tracer_release(move t)
+            }
+            fail e
+        }
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 })?
+    } catch {
+        e => {
+            sharding_release(move sharding)
+            if move tracer is .Some(t) {
+                otel_tracer_release(move t)
+            }
+            fail .Io { message: "admin bind failed on ${e.path}" }
+        }
+    }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            sharding_release(move sharding)
+            if move tracer is .Some(t) {
+                otel_tracer_release(move t)
+            }
+            fail .Io { message: "admin local_port failed on ${e.path}" }
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    AdminServer {
+        listener: move listener,
+        port: bound_port,
+        name: name.clone(),
+        group: group.clone(),
+        sharding: move sharding,
+        tracer: move tracer,
+        cancel: std.tasks.CancelSource.new(),
+    }
+}
+
+/// Returns a shareable shutdown handle for `AdminServer`.
+pub fn AdminServer.shutdown_handle(srv: AdminServer) -> std.tasks.CancelSource {
+    srv.cancel.share()
+}
+
+/// Drops an unstarted `AdminServer` cleanly.
+pub fn AdminServer.drop_unstarted(move srv: AdminServer) needs { std.sys.Net } {
+    let AdminServer { listener, sharding, tracer, cancel, .. } = move srv
+    std.sys.Net.close_quiet(move listener)
+    sharding_release(move sharding)
+    if move tracer is .Some(t) {
+        otel_tracer_release(move t)
+    }
+    std.tasks.CancelSource.close(move cancel)
+}
+
+priv fn parse_http_request_path(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let len = bytes.len()
+    // Extract first line up to \r or \n.
+    let line_end = 0u64
+    while line_end < len && bytes[line_end] != 13u8 && bytes[line_end] != 10u8 {
+        line_end = line_end + 1u64
+    }
+    // Find first space (after HTTP method).
+    let i = 0u64
+    while i < line_end && bytes[i] != 32u8 {
+        i = i + 1u64
+    }
+    if i >= line_end {
+        return ""
+    }
+    let path_start = i + 1u64
+    let path_end = path_start
+    while path_end < line_end && bytes[path_end] != 32u8 && bytes[path_end] != 63u8 {
+        path_end = path_end + 1u64
+    }
+    if path_end <= path_start {
+        return ""
+    }
+    std.text.from_utf8_lossy(bytes[path_start..path_end])
+}
+
+priv fn format_http_response(status_line: str, content_type: str, body: str) -> std.bytes.Bytes {
+    let header = "HTTP/1.1 ${status_line}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(header.len() + body.len())
+    out.push_bytes(std.bytes.of_str(header))
+    out.push_bytes(std.bytes.of_str(body))
+    out
+}
+
+priv fn render_prometheus_metrics(
+    started: bool,
+    shards: u64,
+    otel_stats: Option<otel.BatchStats>,
+) -> str {
+    let started_num = if started { 1u64 } else { 0u64 }
+    let base = "# TYPE blood_cluster_started gauge\nblood_cluster_started ${started_num}\n# TYPE blood_cluster_shards_acquired gauge\nblood_cluster_shards_acquired ${shards}\n"
+    match otel_stats {
+        .None => base
+        .Some(st) => "${base}# TYPE blood_cluster_otel_spans_enqueued_total counter\nblood_cluster_otel_spans_enqueued_total ${st.enqueued}\n# TYPE blood_cluster_otel_spans_exported_total counter\nblood_cluster_otel_spans_exported_total ${st.exported}\n# TYPE blood_cluster_otel_spans_dropped_total counter\nblood_cluster_otel_spans_dropped_total ${st.dropped}\n# TYPE blood_cluster_otel_spans_rejected_total counter\nblood_cluster_otel_spans_rejected_total ${st.rejected}\n# TYPE blood_cluster_otel_export_errors_total counter\nblood_cluster_otel_export_errors_total ${st.export_errors}\n# TYPE blood_cluster_otel_spans_queued gauge\nblood_cluster_otel_spans_queued ${st.queued}\n"
+    }
+}
+
+priv fn handle_admin_conn(
+    move fd: std.os.Fd,
+    name: str,
+    group: str,
+    sharding: std.sync.Shared<std.sync.Mutex<ShardingInner>>,
+    tracer_stats: Option<otel.BatchStats>,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let n = try { std.sys.Net.recv_upto(fd, mut buf, 2048u64)? } catch { _ => 0u64 }
+    if n == 0u64 {
+        return
+    }
+    let req_str = std.text.from_utf8_lossy(buf.view_of())
+    let path = parse_http_request_path(req_str)
+    let started = sharding_is_started(sharding)
+    let shards = sharding_acquired_shard_count(sharding)
+
+    let resp = if path == "/api/admin/healthz" || path == "/healthz" {
+        let body = "{\"status\":\"ok\",\"name\":${std.json.encode(name)},\"group\":${std.json.encode(group)},\"version\":${std.json.encode(VERSION)}}"
+        format_http_response("200 OK", "application/json", body)
+    } else if path == "/api/admin/readyz" || path == "/readyz" {
+        let ready = started && shards > 0u64
+        let body = "{\"ready\":${ready},\"started\":${started},\"shards\":${shards}}"
+        if ready {
+            format_http_response("200 OK", "application/json", body)
+        } else {
+            format_http_response("503 Service Unavailable", "application/json", body)
+        }
+    } else if path == "/api/admin/metrics" || path == "/metrics" {
+        let body = render_prometheus_metrics(started, shards, tracer_stats)
+        format_http_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+    } else {
+        format_http_response("404 Not Found", "application/json", "{\"error\":\"not_found\"}")
+    }
+    let _ = try std.sys.Net.send(fd, resp.view_of())
+}
+
+priv fn read_opt_tracer_stats(
+    tracer: Option<std.sync.Shared<std.sync.Mutex<OtelTracerInner>>>,
+) -> Option<otel.BatchStats> {
+    match tracer {
+        .Some(t) => .Some(otel_tracer_stats(t))
+        .None => .None
+    }
+}
+
+/// Runs the admin HTTP probe server until `shutdown_handle().cancel()` is called.
+pub fn AdminServer.serve(
+    move srv: AdminServer,
+) needs { std.sys.Net, std.sys.Poll } {
+    let AdminServer { listener, name, group, sharding, tracer, cancel, .. } = move srv
+    defer std.sys.Net.close_quiet(move listener)
+    defer sharding_release(move sharding)
+    defer {
+        if move tracer is .Some(t) {
+            otel_tracer_release(move t)
+        }
+    }
+    defer std.tasks.CancelSource.close(move cancel)
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(
+            mut p,
+            listener.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+        .Ok(move p)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(poller) = move poller_res else {
+        return
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    loop () {
+        if cancel.is_cancelled() {
+            break
+        }
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))?
+        } catch {
+            _ => break
+        }
+        if n == 0u64 {
+            continue()
+        }
+        loop () {
+            let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                .Ok(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                e => .Err(e)
+            }
+            match move acc {
+                .Ok(client_fd) => {
+                    let tstats = read_opt_tracer_stats(tracer)
+                    handle_admin_conn(move client_fd, name, group, sharding, tstats)
+                    continue()
+                }
+                .Err(_) => break
+            }
+        }
+        continue()
+    }
+}
+
+priv fn admin_http_get(port: u16, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(req))?
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    loop () {
+        let chunk = std.bytes.Bytes.with_capacity(1024u64)
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 1024u64)?
+        if n == 0u64 {
+            break
+        }
+        out.push_bytes(chunk.view_of())
+        continue()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv layer AdminTestEntities: EntityDispatch {
+    fn handle_effect(_req: PartialRequest, _cancel: std.tasks.CancelToken) -> EntityEffectOutcome {
+        .Success { body: [] }
+    }
+    fn open_stream(_req: PartialRequest) -> StreamMode { .Pull }
+    fn handle_stream(_req: PartialRequest, mut _sink: StreamReplySink, _cancel: std.tasks.CancelToken) -> EntityStreamOutcome {
+        .Done
+    }
+    fn handle_persisted(_msg: PersistedMessage) -> PersistedOutcome {
+        PersistedOutcome { exit_json: json_exit_void(), binary: .Success { body: [] } }
+    }
+    fn handle_notify(_env: Envelope) {}
+    fn on_entity_shutdown(_addr: EntityAddress) {}
+}
+
+priv fn serve_admin_from_ch(ch: std.sync.Channel<AdminServer>) needs { std.sys.Net, std.sys.Poll } {
+    let res: Result<AdminServer, std.sync.ChannelClosed> = try {
+        .Ok(ch.recv()?)
+    } catch {
+        e => .Err(e)
+    }
+    if move res is .Ok(srv) {
+        srv.serve()
+    }
+}
+
+priv fn drain_admin_ch(move ch: std.sync.Channel<AdminServer>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move srv =>
+        AdminServer.drop_unstarted(move srv)
+    }
+}
+
+test "AdminServer serves /api/admin/healthz, /api/admin/readyz, and /api/admin/metrics" {
+    let mem = MemoryStorage.new(35i64)
+    let mem_inner = mem.share_inner()
+    defer MemoryStorage.release(move mem)
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+        MemoryRunnerStorage(move mem_inner),
+        AdminTestEntities,
+    } {
+        let cfg = ShardingConfig {
+            address: RunnerAddress { host: "127.0.0.1", port: 9999i32 },
+            groups: ["blood"],
+            shards_per_group: 4i32,
+        }
+        let sharding = sharding_new(move cfg)
+        let sharding_for_admin = sharding.share()
+        defer sharding_release(move sharding)
+
+        let srv = AdminServer.bind("127.0.0.1", 0i32, "probe-admin", "blood", move sharding_for_admin, .None)?
+        let port = srv.port
+        let stop = srv.shutdown_handle()
+        defer {
+            stop.cancel()
+            std.tasks.CancelSource.close(move stop)
+        }
+
+        let ch = std.sync.Channel.new<AdminServer>(1u64)
+        defer drain_admin_ch(move ch)
+        match ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => AdminServer.drop_unstarted(move item)
+        }
+        std.sync.Channel.close(ch)
+
+        scope {
+            let task = fork { serve_admin_from_ch(ch) }
+            defer {
+                stop.cancel()
+                std.tasks.Task.join_ok(move task)
+            }
+            // Before sharding_start: healthz is 200, readyz is 503.
+            let h = admin_http_get(port, "/api/admin/healthz")?
+            assert h.contains("200 OK")
+            assert h.contains("\"status\":\"ok\"")
+
+            let r0 = admin_http_get(port, "/api/admin/readyz")?
+            assert r0.contains("503 Service Unavailable")
+            assert r0.contains("\"ready\":false")
+
+            // After sharding_start: readyz flips to 200 and metrics exposes shards=4.
+            sharding_start(sharding)?
+            let r1 = admin_http_get(port, "/api/admin/readyz")?
+            assert r1.contains("200 OK")
+            assert r1.contains("\"ready\":true")
+            assert r1.contains("\"shards\":4")
+
+            let m = admin_http_get(port, "/api/admin/metrics")?
+            assert m.contains("200 OK")
+            assert m.contains("blood_cluster_started 1")
+            assert m.contains("blood_cluster_shards_acquired 4")
+        }
+    }
+}

@@ -1,0 +1,1048 @@
+namespace blood_cluster
+
+// PostgreSQL-backed `MessageStorage` matching Effect Cluster 4.2.1 `SqlMessageStorage`
+// (`cluster_messages` + `cluster_replies`) column-for-column and index-for-index.
+//
+// Supports `@ClusterSchema.Persisted` RPCs: primary-key deduplication (`message_id` with
+// SHA-256 fallback > 255 chars), `FOR UPDATE` unprocessed-message claiming, transactional
+// JSON reply persistence (`WithExit` / `Chunk`), and shard reset on graceful shutdown.
+
+pub const MSG_KIND_REQUEST: i32 = 0i32
+pub const MSG_KIND_ACK_CHUNK: i32 = 1i32
+pub const MSG_KIND_INTERRUPT: i32 = 2i32
+pub const REPLY_KIND_WITH_EXIT: i32 = 0i32
+
+/// A persisted cluster envelope row from `cluster_messages`.
+@derive(Eq, Show)
+pub struct PersistedMessage {
+    pub id: i64,
+    pub request_id: i64,
+    pub shard_id: ShardId,
+    pub entity_type: str,
+    pub entity_id: str,
+    pub kind: i32,
+    pub tag: str,
+    pub payload_json: str,
+    pub headers_json: str,
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+    pub sampled: Option<bool>,
+    pub reply_id: Option<i64>,
+}
+
+/// A persisted reply row from `cluster_replies`.
+@derive(Eq, Show)
+pub enum PersistedReply {
+    WithExit {
+        id: i64,
+        request_id: i64,
+        exit_json: str,
+    },
+    Chunk {
+        id: i64,
+        request_id: i64,
+        sequence: i32,
+        values_json: str,
+    },
+}
+
+/// Outcome of `MessageStorage.save_request`.
+@derive(Eq, Show)
+pub enum SaveRequestResult {
+    Success,
+    Duplicate {
+        original_id: i64,
+        last_reply: Option<PersistedReply>,
+    },
+}
+
+/// Computes `cluster_messages.message_id` for a primary key, matching Effect 4.2.1's
+/// `SqlMessageStorage.messageIdForPrimaryKey`: plaintext when `<= 255` bytes, else SHA-256 hex.
+pub fn message_id_for_primary_key(primary_key: str) -> str {
+    if primary_key.len() <= 255u64 {
+        return primary_key.clone()
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(primary_key))
+    std.enc.hex_str(digest)
+}
+
+/// Encodes an Effect 4.2.1 `SqlMessageStorage` JSON `Exit.Success(value_json)`.
+pub fn json_exit_success(value_json: str) -> str {
+    "{\"_tag\":\"Success\",\"value\":$value_json}"
+}
+
+/// Encodes an Effect 4.2.1 `SqlMessageStorage` JSON `Exit.Success(void)` (`undefined` omitted / null).
+pub fn json_exit_void() -> str {
+    "{\"_tag\":\"Success\"}"
+}
+
+/// Encodes an Effect 4.2.1 `SqlMessageStorage` JSON `Exit.Fail(error_json)`.
+pub fn json_exit_fail(error_json: str) -> str {
+    "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":$error_json}]}"
+}
+
+/// Encodes an Effect 4.2.1 `SqlMessageStorage` JSON `Exit.Die(message)`.
+pub fn json_exit_die(message: str) -> str {
+    "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Die\",\"defect\":${std.json.encode(message)}}]}"
+}
+
+/// Shareable service abstracting Effect Cluster's `MessageStorage` (`cluster_messages` + `cluster_replies`).
+pub shareable service MessageStorage default MessageStorage.Null {
+    fn is_enabled() -> bool;
+    fn save_request(
+        msg: PersistedMessage,
+        primary_key: Option<str>,
+        deliver_at: Option<i64>,
+    ) -> SaveRequestResult fails { StorageError };
+    fn save_reply(reply: PersistedReply) fails { StorageError };
+    fn unprocessed_messages(
+        shard_ids: Vec<ShardId>,
+        now_ms: i64,
+        limit: i32,
+    ) -> Vec<PersistedMessage> fails { StorageError };
+    fn unprocessed_message_by_id(
+        id: i64,
+        now_ms: i64,
+    ) -> Option<PersistedMessage> fails { StorageError };
+    fn replies_for(request_ids: Vec<i64>) -> Vec<PersistedReply> fails { StorageError };
+    fn reset_shards(shard_ids: Vec<ShardId>) fails { StorageError };
+}
+
+/// No-op `MessageStorage` layer (default for volatile-only clusters).
+pub layer MessageStorage.Null: MessageStorage {
+    fn is_enabled() -> bool { false }
+    fn save_request(
+        _msg: PersistedMessage,
+        _primary_key: Option<str>,
+        _deliver_at: Option<i64>,
+    ) -> SaveRequestResult fails { StorageError } {
+        .Success
+    }
+    fn save_reply(_reply: PersistedReply) fails { StorageError } {}
+    fn unprocessed_messages(
+        _shard_ids: Vec<ShardId>,
+        _now_ms: i64,
+        _limit: i32,
+    ) -> Vec<PersistedMessage> fails { StorageError } {
+        []
+    }
+    fn unprocessed_message_by_id(
+        _id: i64,
+        _now_ms: i64,
+    ) -> Option<PersistedMessage> fails { StorageError } {
+        .None
+    }
+    fn replies_for(_request_ids: Vec<i64>) -> Vec<PersistedReply> fails { StorageError } {
+        []
+    }
+    fn reset_shards(_shard_ids: Vec<ShardId>) fails { StorageError } {}
+}
+
+// ============================================================================
+// In-Memory MessageStorage (for fast unit tests)
+// ============================================================================
+
+priv struct MemMsgRow {
+    msg: PersistedMessage,
+    processed: bool,
+    last_read: Option<i64>,
+    deliver_at: Option<i64>,
+    last_reply_id: Option<i64>,
+}
+
+pub struct MemMessageStorageState {
+    rows: Map<i64, MemMsgRow>,
+    order: Vec<i64>,
+    by_message_id: Map<str, i64>,
+    replies: Map<i64, PersistedReply>,
+    replies_by_req: Map<i64, Vec<i64>>,
+}
+
+pub linear struct MemoryMessageStorage {
+    pub inner: std.sync.Shared<std.sync.Mutex<MemMessageStorageState>>,
+}
+
+pub fn MemoryMessageStorage.new() -> MemoryMessageStorage {
+    MemoryMessageStorage {
+        inner: std.sync.Shared.new_mutex(MemMessageStorageState {
+            rows: Map.new(),
+            order: [],
+            by_message_id: Map.new(),
+            replies: Map.new(),
+            replies_by_req: Map.new(),
+        }),
+    }
+}
+
+pub fn MemoryMessageStorage.share_inner(
+    s: MemoryMessageStorage,
+) -> std.sync.Shared<std.sync.Mutex<MemMessageStorageState>> {
+    s.inner.share()
+}
+
+pub fn MemoryMessageStorage.release(move s: MemoryMessageStorage) {
+    let MemoryMessageStorage { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn release_mem_msg_inner(move inner: std.sync.Shared<std.sync.Mutex<MemMessageStorageState>>) {
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub layer MemoryMessageStorageLayer(
+    move inner: std.sync.Shared<std.sync.Mutex<MemMessageStorageState>>,
+): MessageStorage {
+    defer release_mem_msg_inner(move inner)
+    fn is_enabled() -> bool { true }
+    fn save_request(
+        msg: PersistedMessage,
+        primary_key: Option<str>,
+        deliver_at: Option<i64>,
+    ) -> SaveRequestResult fails { StorageError } {
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            if primary_key is .Some(pk) {
+                let mid = message_id_for_primary_key(pk)
+                if st.by_message_id.lookup(mid) is .Some(orig_id) {
+                    let last_rep: Option<PersistedReply> = match st.rows.get_view(orig_id) {
+                        .Some(r) => match r.last_reply_id {
+                            .Some(rid) => match st.replies.get_view(rid) {
+                                .Some(rep) => .Some(rep.to_owned())
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    return .Duplicate { original_id: orig_id, last_reply: last_rep }
+                }
+                st.by_message_id.insert(mid, msg.id)
+            }
+            let id = msg.id
+            st.rows.insert(id, MemMsgRow {
+                msg: msg.clone(),
+                processed: false,
+                last_read: .None,
+                deliver_at,
+                last_reply_id: .None,
+            })
+            st.order.push(id)
+            .Success
+        }
+    }
+    fn save_reply(reply: PersistedReply) fails { StorageError } {
+        let (rep_id, req_id, is_exit) = match reply {
+            .WithExit { id, request_id, .. } => (id, request_id, true)
+            .Chunk { id, request_id, .. } => (id, request_id, false)
+        }
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            if st.rows.remove(req_id) is .Some(row) {
+                st.rows.insert(req_id, MemMsgRow {
+                    msg: row.msg,
+                    processed: if is_exit { true } else { row.processed },
+                    last_read: row.last_read,
+                    deliver_at: row.deliver_at,
+                    last_reply_id: .Some(rep_id),
+                })
+                st.replies.insert(rep_id, reply.clone())
+                let list = match st.replies_by_req.remove(req_id) {
+                    .Some(existing) => existing
+                    .None => []
+                }
+                list.push(rep_id)
+                st.replies_by_req.insert(req_id, list)
+            }
+        }
+    }
+    fn unprocessed_messages(
+        shard_ids: Vec<ShardId>,
+        now_ms: i64,
+        limit: i32,
+    ) -> Vec<PersistedMessage> fails { StorageError } {
+        let shard_set: Set<str> = Set.new()
+        for sid in shard_ids {
+            let _ = shard_set.insert(sid.to_key())
+        }
+        let max_n = if limit <= 0i32 { 1024u64 } else { limit.to_u64() }
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            let out: Vec<PersistedMessage> = []
+            for id in st.order.view_of() {
+                if out.len() >= max_n {
+                    break
+                }
+                let take = false
+                if st.rows.get_view(id) is .Some(row) {
+                    let due = match row.deliver_at {
+                        .Some(t) => t <= now_ms
+                        .None => true
+                    }
+                    let unread = match row.last_read {
+                        .Some(lr) => (now_ms - lr) >= 600_000i64
+                        .None => true
+                    }
+                    if !row.processed && due && unread && shard_set.contains(row.msg.shard_id.to_key()) {
+                        take = true
+                    }
+                }
+                if take {
+                    if st.rows.remove(id) is .Some(row) {
+                        out.push(row.msg.clone())
+                        st.rows.insert(id, MemMsgRow {
+                            msg: row.msg,
+                            processed: row.processed,
+                            last_read: .Some(now_ms),
+                            deliver_at: row.deliver_at,
+                            last_reply_id: row.last_reply_id,
+                        })
+                    }
+                }
+            }
+            out
+        }
+    }
+    fn unprocessed_message_by_id(
+        id: i64,
+        now_ms: i64,
+    ) -> Option<PersistedMessage> fails { StorageError } {
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            let take = false
+            if st.rows.get_view(id) is .Some(row) {
+                let due = match row.deliver_at {
+                    .Some(t) => t <= now_ms
+                    .None => true
+                }
+                if !row.processed && due {
+                    take = true
+                }
+            }
+            if take {
+                if st.rows.remove(id) is .Some(row) {
+                    let msg = row.msg.clone()
+                    st.rows.insert(id, MemMsgRow {
+                        msg: row.msg,
+                        processed: row.processed,
+                        last_read: .Some(now_ms),
+                        deliver_at: row.deliver_at,
+                        last_reply_id: row.last_reply_id,
+                    })
+                    return .Some(msg)
+                }
+            }
+            .None
+        }
+    }
+    fn replies_for(request_ids: Vec<i64>) -> Vec<PersistedReply> fails { StorageError } {
+        std.sync.Shared.with_mutex(inner) { st =>
+            let out: Vec<PersistedReply> = []
+            for req_id in request_ids {
+                if st.replies_by_req.get_view(req_id) is .Some(rids) {
+                    for rid in rids.view_of() {
+                        if st.replies.get_view(rid) is .Some(rep) {
+                            out.push(rep.to_owned())
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+    fn reset_shards(shard_ids: Vec<ShardId>) fails { StorageError } {
+        let shard_set: Set<str> = Set.new()
+        for sid in shard_ids {
+            let _ = shard_set.insert(sid.to_key())
+        }
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            for id in st.order.view_of() {
+                let should_reset = false
+                if st.rows.get_view(id) is .Some(row) {
+                    if !row.processed && shard_set.contains(row.msg.shard_id.to_key()) {
+                        should_reset = true
+                    }
+                }
+                if should_reset {
+                    if st.rows.remove(id) is .Some(row) {
+                        st.rows.insert(id, MemMsgRow {
+                            msg: row.msg,
+                            processed: row.processed,
+                            last_read: .None,
+                            deliver_at: row.deliver_at,
+                            last_reply_id: row.last_reply_id,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// PostgreSQL MessageStorage (100% compatible with Effect `SqlMessageStorage`)
+// ============================================================================
+
+pub struct PgMessageStorageConfig {
+    pub prefix: str = "cluster",
+    pub migrate: bool = true,
+    pub pool_size: u64 = 6u64,
+}
+
+pub linear struct PgMessageStorage {
+    pub pool: std.sync.Shared<std.sync.Channel<pg.Conn>>,
+    pub messages_table: str,
+    pub replies_table: str,
+}
+
+pub fn PgMessageStorage.share_pool(
+    s: PgMessageStorage,
+) -> std.sync.Shared<std.sync.Channel<pg.Conn>> {
+    s.pool.share()
+}
+
+priv fn drain_pg_msg_pool(
+    move pool: std.sync.Channel<pg.Conn>,
+) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Channel.close_drain(move pool) { move conn =>
+        conn.close()
+    }
+}
+
+priv fn close_pg_msg_pool(
+    move pool: std.sync.Shared<std.sync.Channel<pg.Conn>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_with(move pool) { move ch =>
+        drain_pg_msg_pool(move ch)
+    }
+}
+
+pub fn PgMessageStorage.close(move s: PgMessageStorage) needs { std.sys.Net, std.sys.Poll } {
+    let PgMessageStorage { pool, .. } = move s
+    close_pg_msg_pool(move pool)
+}
+
+priv fn pool_return_conn(
+    pool: std.sync.Channel<pg.Conn>,
+    move conn: pg.Conn,
+) needs { std.sys.Net, std.sys.Poll } {
+    match pool.try_send(move conn) {
+        .Ok(()) => ()
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+    }
+}
+
+priv fn msg_pg_err(e: pg.Error) -> StorageError {
+    .Sql { message: "$e" }
+}
+
+priv fn msg_escape_ident(s: str) -> str fails { StorageError } {
+    try { pg.quote_ident(s)? } catch { e => fail msg_pg_err(e) }
+}
+
+priv fn msg_escape_lit(s: str) -> str fails { StorageError } {
+    try { pg.quote_literal(s)? } catch { e => fail msg_pg_err(e) }
+}
+
+priv fn msg_cell_str(cell: Option<Vec<u8>>) -> str fails { StorageError } {
+    let .Some(bytes) = cell else {
+        fail .Decode { message: "unexpected NULL in cluster_messages/cluster_replies" }
+    }
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail .Decode { message: "invalid utf-8 in pg column" }
+    }
+}
+
+priv fn msg_cell_opt_str(cell: Option<Vec<u8>>) -> Option<str> fails { StorageError } {
+    let .Some(bytes) = cell else {
+        return .None
+    }
+    let s = try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail .Decode { message: "invalid utf-8 in pg column" }
+    }
+    .Some(s)
+}
+
+priv fn msg_cell_i64(cell: Option<Vec<u8>>) -> i64 fails { StorageError } {
+    let s = msg_cell_str(cell)?
+    try { std.num.parse_i64(s)? } catch {
+        _ => fail .Decode { message: "invalid i64 in pg column: $s" }
+    }
+}
+
+priv fn msg_cell_opt_i64(cell: Option<Vec<u8>>) -> Option<i64> fails { StorageError } {
+    let .Some(s) = msg_cell_opt_str(cell)? else {
+        return .None
+    }
+    let v = try { std.num.parse_i64(s)? } catch {
+        _ => fail .Decode { message: "invalid opt i64 in pg column: $s" }
+    }
+    .Some(v)
+}
+
+priv fn msg_cell_opt_bool(cell: Option<Vec<u8>>) -> Option<bool> fails { StorageError } {
+    let .Some(s) = msg_cell_opt_str(cell)? else {
+        return .None
+    }
+    .Some(s == "t" || s == "true" || s == "1")
+}
+
+/// Connects a pool of PostgreSQL connections and optionally ensures `cluster_messages` +
+/// `cluster_replies` exist with the exact Effect 4.2.1 `SqlMessageStorage` schema and indexes.
+pub fn PgMessageStorage.connect(
+    pg_config: pg.Config,
+    opts: PgMessageStorageConfig,
+) -> PgMessageStorage needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { StorageError } {
+    let raw_msgs = "${opts.prefix}_messages"
+    let raw_reps = "${opts.prefix}_replies"
+    let messages_table = msg_escape_ident(raw_msgs)?
+    let replies_table = msg_escape_ident(raw_reps)?
+    let n_conns = if opts.pool_size == 0u64 { 1u64 } else { opts.pool_size }
+    let first_conn = try { pg.connect(pg_config.clone())? } catch { e => fail msg_pg_err(e) }
+    if opts.migrate {
+        let ddl = "CREATE TABLE IF NOT EXISTS $messages_table (id BIGINT PRIMARY KEY, rowid BIGSERIAL, message_id VARCHAR(255), shard_id VARCHAR(50) NOT NULL, entity_type VARCHAR(150) NOT NULL, entity_id VARCHAR(255) NOT NULL, kind INT NOT NULL, tag VARCHAR(50), payload TEXT, headers TEXT, trace_id VARCHAR(32), span_id VARCHAR(16), sampled BOOLEAN, processed BOOLEAN NOT NULL DEFAULT FALSE, request_id BIGINT NOT NULL, reply_id BIGINT, last_reply_id BIGINT, last_read TIMESTAMP, deliver_at BIGINT, UNIQUE (message_id)); CREATE INDEX IF NOT EXISTS \"${raw_msgs}_shard_idx\" ON $messages_table (shard_id, processed, last_read, deliver_at); CREATE INDEX IF NOT EXISTS \"${raw_msgs}_request_id_idx\" ON $messages_table (request_id); CREATE INDEX IF NOT EXISTS \"${raw_msgs}_rowid_idx\" ON $messages_table (rowid); CREATE INDEX IF NOT EXISTS \"${raw_msgs}_retention_idx\" ON $messages_table (entity_type, processed, last_reply_id); CREATE INDEX IF NOT EXISTS \"${raw_msgs}_address_idx\" ON $messages_table (entity_type, entity_id, tag); CREATE TABLE IF NOT EXISTS $replies_table (id BIGINT PRIMARY KEY, rowid BIGSERIAL, kind INT, request_id BIGINT NOT NULL, payload TEXT NOT NULL, sequence INT, acked BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (request_id, kind), UNIQUE (request_id, sequence)); CREATE INDEX IF NOT EXISTS \"${raw_reps}_request_lookup_idx\" ON $replies_table (request_id, kind, acked);"
+        let _ = try { first_conn.simple_query(ddl)? } catch {
+            e => {
+                first_conn.close()
+                fail msg_pg_err(e)
+            }
+        }
+    }
+    let pool = std.sync.Channel.new<pg.Conn>(n_conns)
+    pool_return_conn(pool, move first_conn)
+    let i = 1u64
+    while i < n_conns {
+        let c_res: Result<pg.Conn, pg.Error> = try {
+            .Ok(pg.connect(pg_config.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        match move c_res {
+            .Ok(c) => pool_return_conn(pool, move c)
+            .Err(e) => {
+                drain_pg_msg_pool(move pool)
+                fail msg_pg_err(e)
+            }
+        }
+        i = i + 1u64
+    }
+    PgMessageStorage {
+        pool: std.sync.Shared.new(move pool),
+        messages_table,
+        replies_table,
+    }
+}
+
+priv fn decode_pg_message_row(row: Vec<Option<Vec<u8>>>) -> PersistedMessage fails { StorageError } {
+    // Columns: 0:id, 1:request_id, 2:shard_id, 3:entity_type, 4:entity_id,
+    // 5:kind, 6:tag, 7:payload, 8:headers, 9:trace_id, 10:span_id, 11:sampled, 12:reply_id
+    if row.len() < 13u64 {
+        fail .Decode { message: "cluster_messages row has fewer than 13 columns" }
+    }
+    let id = msg_cell_i64(row[0].clone())?
+    let request_id = msg_cell_i64(row[1].clone())?
+    let shard_str = msg_cell_str(row[2].clone())?
+    let shard_id = try { ShardId.from_key(shard_str)? } catch {
+        _ => fail .Decode { message: "invalid shard_id in cluster_messages" }
+    }
+    let entity_type = msg_cell_str(row[3].clone())?
+    let entity_id = msg_cell_str(row[4].clone())?
+    let kind = msg_cell_i64(row[5].clone())?.to_i32()
+    let tag = msg_cell_opt_str(row[6].clone())? ?? ""
+    let payload_json = msg_cell_opt_str(row[7].clone())? ?? "{}"
+    let headers_json = msg_cell_opt_str(row[8].clone())? ?? "{}"
+    let trace_id = msg_cell_opt_str(row[9].clone())?
+    let span_id = msg_cell_opt_str(row[10].clone())?
+    let sampled = msg_cell_opt_bool(row[11].clone())?
+    let reply_id = msg_cell_opt_i64(row[12].clone())?
+    PersistedMessage {
+        id,
+        request_id,
+        shard_id,
+        entity_type,
+        entity_id,
+        kind,
+        tag,
+        payload_json,
+        headers_json,
+        trace_id,
+        span_id,
+        sampled,
+        reply_id,
+    }
+}
+
+priv fn decode_pg_reply_row(row: Vec<Option<Vec<u8>>>) -> PersistedReply fails { StorageError } {
+    // Columns: 0:id, 1:kind, 2:request_id, 3:payload, 4:sequence
+    if row.len() < 5u64 {
+        fail .Decode { message: "cluster_replies row has fewer than 5 columns" }
+    }
+    let id = msg_cell_i64(row[0].clone())?
+    let kind_opt = msg_cell_opt_i64(row[1].clone())?
+    let request_id = msg_cell_i64(row[2].clone())?
+    let payload = msg_cell_str(row[3].clone())?
+    let seq_opt = msg_cell_opt_i64(row[4].clone())?
+    if kind_opt is .Some(k) {
+        if k == 0i64 {
+            return .WithExit { id, request_id, exit_json: payload }
+        }
+    }
+    .Chunk {
+        id,
+        request_id,
+        sequence: (seq_opt ?? 0i64).to_i32(),
+        values_json: payload,
+    }
+}
+
+priv fn build_msg_shard_in_csv(shard_ids: Vec<ShardId>) -> str fails { StorageError } {
+    let b = std.bytes.Bytes.with_capacity(shard_ids.len() * 20u64)
+    for i in 0u64..shard_ids.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_str(msg_escape_lit(shard_ids[i].to_key())?)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => fail .Decode { message: "utf8" } }
+}
+
+priv fn build_i64_csv(ids: Vec<i64>) -> str fails { StorageError } {
+    let b = std.bytes.Bytes.with_capacity(ids.len() * 22u64)
+    for i in 0u64..ids.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_i64(ids[i])
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => fail .Decode { message: "utf8" } }
+}
+
+/// Live pooled PostgreSQL `MessageStorage` layer sharing `cluster_messages` & `cluster_replies`
+/// directly with Effect Cluster 4.2.1's `SqlMessageStorage`. Uses a lock-free `Channel<pg.Conn>`
+/// pool, cached prepared statements (`PrepareMode.Auto`), and single-roundtrip atomic CTE reply writes.
+pub layer PgMessageStorageLayer(
+    move pool: std.sync.Shared<std.sync.Channel<pg.Conn>>,
+    messages_table: str,
+    replies_table: str,
+): MessageStorage needs { std.sys.Net, std.sys.Poll } {
+    defer close_pg_msg_pool(move pool)
+    fn is_enabled() -> bool { true }
+    fn save_request(
+        msg: PersistedMessage,
+        primary_key: Option<str>,
+        deliver_at: Option<i64>,
+    ) -> SaveRequestResult fails { StorageError } {
+        let mid_opt: Option<str> = match primary_key {
+            .Some(pk) => .Some(message_id_for_primary_key(pk))
+            .None => .None
+        }
+        let mid_sql = match mid_opt {
+            .Some(s) => msg_escape_lit(s)?
+            .None => "NULL"
+        }
+        let tid_sql = match msg.trace_id {
+            .Some(s) => msg_escape_lit(s)?
+            .None => "NULL"
+        }
+        let sid_sql = match msg.span_id {
+            .Some(s) => msg_escape_lit(s)?
+            .None => "NULL"
+        }
+        let samp_sql = match msg.sampled {
+            .Some(true) => "TRUE"
+            .Some(false) => "FALSE"
+            .None => "NULL"
+        }
+        let deliv_sql = match deliver_at {
+            .Some(ms) => "${ms}"
+            .None => "NULL"
+        }
+        let shard_lit = msg_escape_lit(msg.shard_id.to_key())?
+        let et_lit = msg_escape_lit(msg.entity_type)?
+        let eid_lit = msg_escape_lit(msg.entity_id)?
+        let tag_lit = msg_escape_lit(msg.tag)?
+        let pay_lit = msg_escape_lit(msg.payload_json)?
+        let hdr_lit = msg_escape_lit(msg.headers_json)?
+
+        let res: Result<SaveRequestResult, StorageError> = std.sync.Shared.with(pool) { ch =>
+            let conn_res: Result<pg.Conn, std.sync.ChannelClosed> = try {
+                .Ok(ch.recv()?)
+            } catch {
+                e => .Err(e)
+            }
+            let conn = match move conn_res {
+                .Ok(c) => c
+                .Err(_) => return .Err(.Sql { message: "pg message pool closed" })
+            }
+            defer pool_return_conn(ch, move conn)
+
+            let mt = messages_table.clone()
+            let rt = replies_table.clone()
+            let ins_sql = "INSERT INTO $mt (id, message_id, shard_id, entity_type, entity_id, kind, tag, payload, headers, trace_id, span_id, sampled, request_id, deliver_at) VALUES (${msg.id}, $mid_sql, $shard_lit, $et_lit, $eid_lit, ${msg.kind}, $tag_lit, $pay_lit, $hdr_lit, $tid_sql, $sid_sql, $samp_sql, ${msg.request_id}, $deliv_sql) ON CONFLICT (message_id) DO NOTHING RETURNING id"
+            let qr_res: Result<pg.QueryResult, pg.Error> = try {
+                .Ok(conn.query(ins_sql, [], 0u64, .None)?)
+            } catch {
+                e => .Err(e)
+            }
+            let qr = match qr_res {
+                .Ok(q) => q
+                .Err(e) => return .Err(msg_pg_err(e))
+            }
+            if qr.rows.len() > 0u64 {
+                return .Ok(.Success)
+            }
+            if mid_opt is .Some(_) {
+                let sel_sql = "SELECT m.id, r.id, r.kind, r.request_id, r.payload, r.sequence FROM $mt m LEFT JOIN $rt r ON r.id = m.last_reply_id WHERE m.message_id = $mid_sql"
+                let dqr_res: Result<pg.QueryResult, pg.Error> = try {
+                    .Ok(conn.query(sel_sql, [], 0u64, .None)?)
+                } catch {
+                    e => .Err(e)
+                }
+                let dqr = match dqr_res {
+                    .Ok(q) => q
+                    .Err(e) => return .Err(msg_pg_err(e))
+                }
+                if dqr.rows.len() > 0u64 {
+                    let r = dqr.rows[0].clone()
+                    let parsed: Result<SaveRequestResult, StorageError> = try {
+                        let orig_id = msg_cell_i64(r[0].clone())?
+                        let last_reply: Option<PersistedReply> = if r[1].is_some() {
+                            let rep_row: Vec<Option<Vec<u8>>> = [
+                                r[1].clone(),
+                                r[2].clone(),
+                                r[3].clone(),
+                                r[4].clone(),
+                                r[5].clone(),
+                            ]
+                            .Some(decode_pg_reply_row(rep_row)?)
+                        } else {
+                            .None
+                        }
+                        .Ok(.Duplicate { original_id: orig_id, last_reply })
+                    } catch {
+                        e => .Err(e)
+                    }
+                    return parsed
+                }
+            }
+            .Ok(.Success)
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    fn save_reply(reply: PersistedReply) fails { StorageError } {
+        let mt = messages_table.clone()
+        let rt = replies_table.clone()
+        let res: Result<(), StorageError> = std.sync.Shared.with(pool) { ch =>
+            let conn_res: Result<pg.Conn, std.sync.ChannelClosed> = try {
+                .Ok(ch.recv()?)
+            } catch {
+                e => .Err(e)
+            }
+            let conn = match move conn_res {
+                .Ok(c) => c
+                .Err(_) => return .Err(.Sql { message: "pg message pool closed" })
+            }
+            defer pool_return_conn(ch, move conn)
+
+            let write_res: Result<(), pg.Error> = match reply {
+                .WithExit { id, request_id, exit_json } => {
+                    let sql = "WITH locked AS (SELECT id FROM $mt WHERE id = $1::bigint FOR UPDATE), upd AS (UPDATE $mt SET processed = TRUE, last_reply_id = $2::bigint WHERE request_id = $1::bigint AND EXISTS (SELECT 1 FROM locked)) INSERT INTO $rt (id, kind, request_id, payload, sequence) SELECT $2::bigint, 0, $1::bigint, $3::text, NULL FROM locked ON CONFLICT DO NOTHING"
+                    let params = [
+                        pg.Param.text("${request_id}"),
+                        pg.Param.text("${id}"),
+                        pg.Param.text(exit_json),
+                    ]
+                    try {
+                        let _ = conn.exec(sql, params, 2u64, .Auto)?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                }
+                .Chunk { id, request_id, sequence, values_json } => {
+                    let sql = "WITH locked AS (SELECT id FROM $mt WHERE id = $1::bigint FOR UPDATE), upd AS (UPDATE $mt SET last_reply_id = $2::bigint WHERE id = $1::bigint AND EXISTS (SELECT 1 FROM locked)) INSERT INTO $rt (id, kind, request_id, payload, sequence) SELECT $2::bigint, NULL, $1::bigint, $3::text, $4::int FROM locked ON CONFLICT DO NOTHING"
+                    let params = [
+                        pg.Param.text("${request_id}"),
+                        pg.Param.text("${id}"),
+                        pg.Param.text(values_json),
+                        pg.Param.text("${sequence}"),
+                    ]
+                    try {
+                        let _ = conn.exec(sql, params, 3u64, .Auto)?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                }
+            }
+            match write_res {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err(msg_pg_err(e))
+            }
+        }
+        if res is .Err(e) {
+            fail e
+        }
+    }
+    fn unprocessed_messages(
+        shard_ids: Vec<ShardId>,
+        now_ms: i64,
+        limit: i32,
+    ) -> Vec<PersistedMessage> fails { StorageError } {
+        if shard_ids.len() == 0u64 {
+            return []
+        }
+        let in_csv = build_msg_shard_in_csv(shard_ids)?
+        let lim = if limit <= 0i32 { 256i32 } else { limit }
+        let mt = messages_table.clone()
+        let rt = replies_table.clone()
+        let res: Result<Vec<PersistedMessage>, StorageError> = std.sync.Shared.with(pool) { ch =>
+            let conn_res: Result<pg.Conn, std.sync.ChannelClosed> = try {
+                .Ok(ch.recv()?)
+            } catch {
+                e => .Err(e)
+            }
+            let conn = match move conn_res {
+                .Ok(c) => c
+                .Err(_) => return .Err(.Sql { message: "pg message pool closed" })
+            }
+            defer pool_return_conn(ch, move conn)
+
+            let sql = "WITH messages AS (UPDATE $mt m SET last_read = NOW() FROM (SELECT m.id, m.rowid, m.request_id, m.shard_id, m.entity_type, m.entity_id, m.kind, m.tag, m.payload, m.headers, m.trace_id, m.span_id, m.sampled, m.reply_id FROM $mt m WHERE m.shard_id IN ($in_csv) AND NOT EXISTS (SELECT 1 FROM $rt WHERE request_id = m.request_id AND (kind = 0 OR acked = FALSE)) AND m.processed = FALSE AND (m.last_read IS NULL OR m.last_read < NOW() - INTERVAL '10 minutes') AND (m.deliver_at IS NULL OR m.deliver_at <= $now_ms) ORDER BY m.rowid ASC LIMIT $lim FOR UPDATE SKIP LOCKED) AS ids WHERE m.id = ids.id RETURNING ids.id, ids.request_id, ids.shard_id, ids.entity_type, ids.entity_id, ids.kind, ids.tag, ids.payload, ids.headers, ids.trace_id, ids.span_id, ids.sampled, ids.reply_id, ids.rowid) SELECT id, request_id, shard_id, entity_type, entity_id, kind, tag, payload, headers, trace_id, span_id, sampled, reply_id FROM messages ORDER BY rowid ASC"
+            let qr_res: Result<pg.QueryResult, pg.Error> = try {
+                .Ok(conn.query(sql, [], 0u64, .None)?)
+            } catch {
+                e => .Err(e)
+            }
+            let qr = match qr_res {
+                .Ok(q) => q
+                .Err(e) => return .Err(msg_pg_err(e))
+            }
+            try {
+                let out: Vec<PersistedMessage> = Vec.with_capacity(qr.rows.len())
+                for row in qr.rows {
+                    out.push(decode_pg_message_row(row.clone())?)
+                }
+                .Ok(out)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    fn unprocessed_message_by_id(
+        id: i64,
+        now_ms: i64,
+    ) -> Option<PersistedMessage> fails { StorageError } {
+        let mt = messages_table.clone()
+        let rt = replies_table.clone()
+        let res: Result<Option<PersistedMessage>, StorageError> = std.sync.Shared.with(pool) { ch =>
+            let conn_res: Result<pg.Conn, std.sync.ChannelClosed> = try {
+                .Ok(ch.recv()?)
+            } catch {
+                e => .Err(e)
+            }
+            let conn = match move conn_res {
+                .Ok(c) => c
+                .Err(_) => return .Err(.Sql { message: "pg message pool closed" })
+            }
+            defer pool_return_conn(ch, move conn)
+
+            let sql = "WITH claimed AS (UPDATE $mt m SET last_read = NOW() FROM (SELECT m.id, m.request_id, m.shard_id, m.entity_type, m.entity_id, m.kind, m.tag, m.payload, m.headers, m.trace_id, m.span_id, m.sampled, m.reply_id FROM $mt m WHERE m.id = $1::bigint AND NOT EXISTS (SELECT 1 FROM $rt WHERE request_id = m.request_id AND (kind = 0 OR acked = FALSE)) AND m.processed = FALSE AND (m.last_read IS NULL OR m.last_read < NOW() - INTERVAL '10 minutes') AND (m.deliver_at IS NULL OR m.deliver_at <= $2::bigint) FOR UPDATE SKIP LOCKED) AS ids WHERE m.id = ids.id RETURNING ids.id, ids.request_id, ids.shard_id, ids.entity_type, ids.entity_id, ids.kind, ids.tag, ids.payload, ids.headers, ids.trace_id, ids.span_id, ids.sampled, ids.reply_id) SELECT id, request_id, shard_id, entity_type, entity_id, kind, tag, payload, headers, trace_id, span_id, sampled, reply_id FROM claimed"
+            let params = [pg.Param.text("${id}"), pg.Param.text("${now_ms}")]
+            let qr_res: Result<pg.QueryResult, pg.Error> = try {
+                .Ok(conn.query(sql, params, 1u64, .Auto)?)
+            } catch {
+                e => .Err(e)
+            }
+            let qr = match qr_res {
+                .Ok(q) => q
+                .Err(e) => return .Err(msg_pg_err(e))
+            }
+            if qr.rows.len() == 0u64 {
+                return .Ok(.None)
+            }
+            try {
+                .Ok(.Some(decode_pg_message_row(qr.rows[0].clone())?))
+            } catch {
+                e => .Err(e)
+            }
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    fn replies_for(request_ids: Vec<i64>) -> Vec<PersistedReply> fails { StorageError } {
+        if request_ids.len() == 0u64 {
+            return []
+        }
+        let csv = build_i64_csv(request_ids)?
+        let rt = replies_table.clone()
+        let res: Result<Vec<PersistedReply>, StorageError> = std.sync.Shared.with(pool) { ch =>
+            let conn_res: Result<pg.Conn, std.sync.ChannelClosed> = try {
+                .Ok(ch.recv()?)
+            } catch {
+                e => .Err(e)
+            }
+            let conn = match move conn_res {
+                .Ok(c) => c
+                .Err(_) => return .Err(.Sql { message: "pg message pool closed" })
+            }
+            defer pool_return_conn(ch, move conn)
+
+            let sql = "SELECT id, kind, request_id, payload, sequence FROM $rt WHERE request_id IN ($csv) AND (kind = 0 OR (kind IS NULL AND acked = FALSE)) ORDER BY rowid ASC"
+            let qr_res: Result<pg.QueryResult, pg.Error> = try {
+                .Ok(conn.query(sql, [], 0u64, .None)?)
+            } catch {
+                e => .Err(e)
+            }
+            let qr = match qr_res {
+                .Ok(q) => q
+                .Err(e) => return .Err(msg_pg_err(e))
+            }
+            try {
+                let out: Vec<PersistedReply> = Vec.with_capacity(qr.rows.len())
+                for row in qr.rows {
+                    out.push(decode_pg_reply_row(row.clone())?)
+                }
+                .Ok(out)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    fn reset_shards(shard_ids: Vec<ShardId>) fails { StorageError } {
+        if shard_ids.len() == 0u64 {
+            return
+        }
+        let in_csv = build_msg_shard_in_csv(shard_ids)?
+        let mt = messages_table.clone()
+        let res: Result<(), StorageError> = std.sync.Shared.with(pool) { ch =>
+            let conn_res: Result<pg.Conn, std.sync.ChannelClosed> = try {
+                .Ok(ch.recv()?)
+            } catch {
+                e => .Err(e)
+            }
+            let conn = match move conn_res {
+                .Ok(c) => c
+                .Err(_) => return .Err(.Sql { message: "pg message pool closed" })
+            }
+            defer pool_return_conn(ch, move conn)
+
+            let sql = "WITH messages AS (SELECT id FROM $mt WHERE processed = FALSE AND shard_id IN ($in_csv) ORDER BY rowid ASC FOR UPDATE) UPDATE $mt SET last_read = NULL WHERE id IN (SELECT id FROM messages)"
+            let r: Result<(), pg.Error> = try {
+                let _ = conn.simple_query(sql)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match r {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err(msg_pg_err(e))
+            }
+        }
+        if res is .Err(e) {
+            fail e
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "MessageStorage primaryKey hashing, JSON exit format, deduplication, and shard reset" {
+    // 1. Primary key <= 255 stays plaintext; > 255 hashes to 64-hex SHA-256 matching Effect 4.2.1
+    assert message_id_for_primary_key("BloodProbe/e-1/PersistedEcho/k1") == "BloodProbe/e-1/PersistedEcho/k1"
+    let long_key = std.bytes.Bytes.with_capacity(300u64)
+    for _ in 0u64..300u64 {
+        long_key.push_byte(97u8) // 'a'
+    }
+    let long_s = long_key.to_str()?
+    let hashed = message_id_for_primary_key(long_s)
+    assert hashed.len() == 64u64
+    assert !hashed.contains("/")
+
+    // 2. JSON exit formats match Effect 4.2.1 SqlMessageStorage byte-for-byte
+    assert json_exit_success("{\"echoed\":\"hi\",\"doubled\":42,\"runner\":\"blood-1\"}") == "{\"_tag\":\"Success\",\"value\":{\"echoed\":\"hi\",\"doubled\":42,\"runner\":\"blood-1\"}}"
+    assert json_exit_fail("{\"_tag\":\"ProbeError\",\"reason\":\"boom\"}") == "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"ProbeError\",\"reason\":\"boom\"}}]}"
+
+    // 3. In-memory save, claim, reset, reply, and deduplication lifecycle
+    let store = MemoryMessageStorage.new()
+    let st_inner = store.share_inner()
+    defer MemoryMessageStorage.release(move store)
+    provide { MemoryMessageStorageLayer(move st_inner) } {
+        assert MessageStorage.is_enabled()
+        let shard = ShardId { group: "blood", id: 3i32 }
+        let msg = PersistedMessage {
+            id: 9001i64,
+            request_id: 9001i64,
+            shard_id: shard.clone(),
+            entity_type: "BloodProbe",
+            entity_id: "ent-1",
+            kind: MSG_KIND_REQUEST,
+            tag: "PersistedEcho",
+            payload_json: "{\"text\":\"durable\",\"n\":7,\"key\":\"k1\"}",
+            headers_json: "{}",
+            trace_id: .None,
+            span_id: .None,
+            sampled: .None,
+            reply_id: .None,
+        }
+        let r1 = MessageStorage.save_request(msg.clone(), .Some("BloodProbe/ent-1/PersistedEcho/k1"), .None)?
+        assert r1 == .Success
+
+        // Claim unprocessed
+        let claimed = MessageStorage.unprocessed_messages([shard.clone()], 1_000_000i64, 16i32)?
+        assert claimed.len() == 1u64
+        assert claimed[0].id == 9001i64
+
+        // Second claim while leased returns empty
+        let empty = MessageStorage.unprocessed_messages([shard.clone()], 1_000_500i64, 16i32)?
+        assert empty.len() == 0u64
+
+        // Reset shard (simulating graceful shutdown) releases claim for next owner
+        MessageStorage.reset_shards([shard.clone()])?
+        let reclaimed = MessageStorage.unprocessed_messages([shard.clone()], 1_000_600i64, 16i32)?
+        assert reclaimed.len() == 1u64
+
+        // Save WithExit reply -> marks processed + duplicate primaryKey returns cached reply!
+        let rep = PersistedReply.WithExit {
+            id: 9002i64,
+            request_id: 9001i64,
+            exit_json: json_exit_success("{\"echoed\":\"durable\",\"doubled\":14,\"runner\":\"blood-1\"}"),
+        }
+        MessageStorage.save_reply(rep.clone())?
+
+        let dup_msg = PersistedMessage {
+            id: 9003i64,
+            request_id: 9003i64,
+            shard_id: shard.clone(),
+            entity_type: "BloodProbe",
+            entity_id: "ent-1",
+            kind: MSG_KIND_REQUEST,
+            tag: "PersistedEcho",
+            payload_json: "{\"text\":\"durable\",\"n\":7,\"key\":\"k1\"}",
+            headers_json: "{}",
+            trace_id: .None,
+            span_id: .None,
+            sampled: .None,
+            reply_id: .None,
+        }
+        let r2 = MessageStorage.save_request(dup_msg, .Some("BloodProbe/ent-1/PersistedEcho/k1"), .None)?
+        assert r2 == .Duplicate { original_id: 9001i64, last_reply: .Some(rep) }
+    }
+}

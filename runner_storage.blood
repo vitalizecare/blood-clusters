@@ -1,0 +1,643 @@
+namespace blood_cluster
+
+/// Error raised by `RunnerStorage` backends.
+@derive(Eq, Show)
+pub enum StorageError {
+    Sql { message: str },
+    Decode { message: str },
+    Disconnected,
+}
+
+/// Registered runner + health flag returned by `RunnerStorage.get_runners`.
+@derive(Eq, Show)
+pub struct RunnerEntry {
+    pub runner: Runner,
+    pub healthy: bool,
+}
+
+/// Runner registration and shard-lock persistence boundary, matching Effect's `RunnerStorage`.
+pub shareable service RunnerStorage {
+    fn register(runner: Runner, healthy: bool) -> i32 fails { StorageError };
+    fn unregister(address: RunnerAddress) fails { StorageError };
+    fn get_runners() -> Vec<RunnerEntry> fails { StorageError };
+    fn set_runner_health(address: RunnerAddress, healthy: bool) fails { StorageError };
+    fn acquire(address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> fails { StorageError };
+    fn refresh(address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> fails { StorageError };
+    fn release(address: RunnerAddress, shard_id: ShardId) fails { StorageError };
+    fn release_all(address: RunnerAddress) fails { StorageError };
+}
+
+// ============================================================================
+// In-Memory Multi-Runner Storage (for deterministic tests and local clusters)
+// ============================================================================
+
+priv struct MemLock {
+    owner: str,
+    acquired_ns: i64,
+}
+
+priv struct MemRunnerRow {
+    runner: Runner,
+    healthy: bool,
+    last_heartbeat_ns: i64,
+}
+
+pub struct MemStorageState {
+    next_machine_id: i32,
+    expiration_ns: i64,
+    runners: Map<str, MemRunnerRow>,
+    locks: Map<str, MemLock>,
+}
+
+/// Shareable handle to an in-memory multi-runner `RunnerStorage` backend.
+pub linear struct MemoryStorage {
+    pub inner: std.sync.Shared<std.sync.Mutex<MemStorageState>>,
+}
+
+pub fn MemoryStorage.share_inner(s: MemoryStorage) -> std.sync.Shared<std.sync.Mutex<MemStorageState>> {
+    s.inner.share()
+}
+
+priv fn release_mem_inner(move inner: std.sync.Shared<std.sync.Mutex<MemStorageState>>) {
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn MemoryStorage.new(expiration_secs: i64) -> MemoryStorage {
+    MemoryStorage {
+        inner: std.sync.Shared.new_mutex(MemStorageState {
+            next_machine_id: 1i32,
+            expiration_ns: expiration_secs * 1_000_000_000i64,
+            runners: Map.new(),
+            locks: Map.new(),
+        }),
+    }
+}
+
+pub fn MemoryStorage.share(s: MemoryStorage) -> MemoryStorage {
+    MemoryStorage { inner: s.inner.share() }
+}
+
+pub fn MemoryStorage.release(move s: MemoryStorage) {
+    let MemoryStorage { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn MemoryStorage.register(s: MemoryStorage, runner: Runner, healthy: bool) -> i32 needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let key = runner.address.to_key()
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        let mid = st.next_machine_id
+        st.next_machine_id = mid + 1i32
+        st.runners.insert(key.clone(), MemRunnerRow {
+            runner: runner.clone(),
+            healthy,
+            last_heartbeat_ns: now,
+        })
+        mid
+    }
+}
+
+pub fn MemoryStorage.unregister(s: MemoryStorage, address: RunnerAddress) {
+    let key = address.to_key()
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        let _ = st.runners.remove(key)
+    }
+}
+
+pub fn MemoryStorage.get_runners(s: MemoryStorage) -> Vec<RunnerEntry> needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        let out: Vec<RunnerEntry> = []
+        let cutoff = now - st.expiration_ns
+        st.runners.for_each { _, row =>
+            if row.last_heartbeat_ns >= cutoff {
+                out.push(RunnerEntry {
+                    runner: row.runner.clone(),
+                    healthy: row.healthy,
+                })
+            }
+        }
+        out
+    }
+}
+
+pub fn MemoryStorage.set_runner_health(s: MemoryStorage, address: RunnerAddress, healthy: bool) {
+    let key = address.to_key()
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        if st.runners.get_view(key) is .Some(existing) {
+            let updated = MemRunnerRow {
+                runner: existing.runner.clone(),
+                healthy,
+                last_heartbeat_ns: existing.last_heartbeat_ns,
+            }
+            st.runners.insert(key.clone(), updated)
+        }
+    }
+}
+
+pub fn MemoryStorage.acquire(s: MemoryStorage, address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let owner = address.to_key()
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        let cutoff = now - st.expiration_ns
+        let acquired: Vec<ShardId> = []
+        for sid in shard_ids {
+            let skey = sid.to_key()
+            let can_take = true
+            if st.locks.get_view(skey) is .Some(cur) {
+                if cur.owner != owner && cur.acquired_ns >= cutoff {
+                    can_take = false
+                }
+            }
+            if can_take {
+                st.locks.insert(skey, MemLock { owner: owner.clone(), acquired_ns: now })
+                acquired.push(sid.clone())
+            }
+        }
+        acquired
+    }
+}
+
+pub fn MemoryStorage.refresh(s: MemoryStorage, address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let owner = address.to_key()
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        if st.runners.get_view(owner) is .Some(existing) {
+            let updated = MemRunnerRow {
+                runner: existing.runner.clone(),
+                healthy: existing.healthy,
+                last_heartbeat_ns: now,
+            }
+            st.runners.insert(owner.clone(), updated)
+        }
+        let kept: Vec<ShardId> = []
+        for sid in shard_ids {
+            let skey = sid.to_key()
+            if st.locks.get_view(skey) is .Some(cur) {
+                if cur.owner == owner {
+                    st.locks.insert(skey, MemLock { owner: owner.clone(), acquired_ns: now })
+                    kept.push(sid.clone())
+                }
+            }
+        }
+        kept
+    }
+}
+
+pub fn MemoryStorage.release_shard(s: MemoryStorage, address: RunnerAddress, shard_id: ShardId) {
+    let owner = address.to_key()
+    let skey = shard_id.to_key()
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        let matches = false
+        if st.locks.get_view(skey) is .Some(cur) {
+            if cur.owner == owner {
+                matches = true
+            }
+        }
+        if matches {
+            let _ = st.locks.remove(skey)
+        }
+    }
+}
+
+pub fn MemoryStorage.release_all(s: MemoryStorage, address: RunnerAddress) {
+    let owner = address.to_key()
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        let to_drop: Vec<str> = []
+        st.locks.for_each { k, cur =>
+            if cur.owner == owner {
+                to_drop.push(k.clone())
+            }
+        }
+        for k in to_drop {
+            let _ = st.locks.remove(k)
+        }
+    }
+}
+
+/// Provides `RunnerStorage` backed by a shared `MemoryStorage` handle.
+pub layer MemoryRunnerStorage(move inner: std.sync.Shared<std.sync.Mutex<MemStorageState>>): RunnerStorage needs { std.sys.Clock } {
+    defer release_mem_inner(move inner)
+    fn register(runner: Runner, healthy: bool) -> i32 fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.register(runner, healthy)
+    }
+    fn unregister(address: RunnerAddress) fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.unregister(address)
+    }
+    fn get_runners() -> Vec<RunnerEntry> fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.get_runners()
+    }
+    fn set_runner_health(address: RunnerAddress, healthy: bool) fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.set_runner_health(address, healthy)
+    }
+    fn acquire(address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.acquire(address, shard_ids)
+    }
+    fn refresh(address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.refresh(address, shard_ids)
+    }
+    fn release(address: RunnerAddress, shard_id: ShardId) fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.release_shard(address, shard_id)
+    }
+    fn release_all(address: RunnerAddress) fails { StorageError } {
+        let mem = MemoryStorage { inner: inner.share() }
+        defer MemoryStorage.release(move mem)
+        mem.release_all(address)
+    }
+}
+
+// ============================================================================
+// PostgreSQL RunnerStorage (100% compatible with Effect `SqlRunnerStorage`)
+// Implements 1-RTT batched `INSERT ... RETURNING shard_id` and ordered
+// `FOR UPDATE` delete (matching upstream Effect PR #12490).
+// ============================================================================
+
+/// Configuration for `PgStorage`.
+pub struct PgStorageConfig {
+    pub prefix: str = "cluster",
+    pub expiration_secs: i64 = 35i64,
+    pub migrate: bool = true,
+}
+
+pub struct PgStorageInner {
+    conn: pg.Conn,
+    runners_table: str,
+    locks_table: str,
+    expiration_secs: i64,
+}
+
+/// Thread-safe PostgreSQL `RunnerStorage` handle over `pkg/pg`.
+pub linear struct PgStorage {
+    pub inner: std.sync.Shared<std.sync.Mutex<PgStorageInner>>,
+}
+
+pub fn PgStorage.share_inner(s: PgStorage) -> std.sync.Shared<std.sync.Mutex<PgStorageInner>> {
+    s.inner.share()
+}
+
+priv fn close_pg_inner(move inner: std.sync.Shared<std.sync.Mutex<PgStorageInner>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        let PgStorageInner { conn, .. } = move st
+        conn.close()
+    }
+}
+
+priv fn pg_err(e: pg.Error) -> StorageError {
+    .Sql { message: "$e" }
+}
+
+priv fn escape_sql_literal(s: str) -> str fails { StorageError } {
+    try { pg.quote_literal(s)? } catch { e => fail pg_err(e) }
+}
+
+priv fn escape_sql_ident(s: str) -> str fails { StorageError } {
+    try { pg.quote_ident(s)? } catch { e => fail pg_err(e) }
+}
+
+priv fn build_shard_values_csv(owner_lit: str, shard_ids: Vec<ShardId>) -> str fails { StorageError } {
+    let b = std.bytes.Bytes.with_capacity(shard_ids.len() * 48u64)
+    for i in 0u64..shard_ids.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        let slit = escape_sql_literal(shard_ids[i].to_key())?
+        b.push_byte(40u8) // '('
+        b.push_str(slit)
+        b.push_str(", ")
+        b.push_str(owner_lit)
+        b.push_str(", NOW())")
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => fail .Decode { message: "utf8" } }
+}
+
+priv fn build_shard_in_list(shard_ids: Vec<ShardId>) -> str fails { StorageError } {
+    let b = std.bytes.Bytes.with_capacity(shard_ids.len() * 24u64)
+    b.push_byte(40u8)
+    for i in 0u64..shard_ids.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        let slit = escape_sql_literal(shard_ids[i].to_key())?
+        b.push_str(slit)
+    }
+    b.push_byte(41u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => fail .Decode { message: "utf8" } }
+}
+
+priv fn cell_to_str(cell: Option<Vec<u8>>) -> str fails { StorageError } {
+    let .Some(bytes) = cell else {
+        fail .Decode { message: "unexpected NULL column" }
+    }
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail .Decode { message: "invalid utf-8 in pg column" }
+    }
+}
+
+/// Connects to PostgreSQL and optionally ensures `cluster_runners` and `cluster_locks` exist.
+pub fn PgStorage.connect(
+    pg_config: pg.Config,
+    opts: PgStorageConfig,
+) -> PgStorage needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { StorageError } {
+    let runners_table = escape_sql_ident("${opts.prefix}_runners")?
+    let locks_table = escape_sql_ident("${opts.prefix}_locks")?
+    let conn = try { pg.connect(pg_config)? } catch { e => fail pg_err(e) }
+    if opts.migrate {
+        let create_runners = "CREATE TABLE IF NOT EXISTS $runners_table (machine_id SERIAL PRIMARY KEY, address VARCHAR(255) NOT NULL, runner TEXT NOT NULL, healthy BOOLEAN NOT NULL DEFAULT TRUE, last_heartbeat TIMESTAMP NOT NULL DEFAULT NOW(), UNIQUE(address))"
+        let create_locks = "CREATE TABLE IF NOT EXISTS $locks_table (shard_id VARCHAR(50) PRIMARY KEY, address VARCHAR(255) NOT NULL, acquired_at TIMESTAMP NOT NULL)"
+        let _ = try { conn.simple_query(create_runners)? } catch {
+            e => {
+                conn.close()
+                fail pg_err(e)
+            }
+        }
+        let _ = try { conn.simple_query(create_locks)? } catch {
+            e => {
+                conn.close()
+                fail pg_err(e)
+            }
+        }
+    }
+    PgStorage {
+        inner: std.sync.Shared.new_mutex(PgStorageInner {
+            conn: move conn,
+            runners_table,
+            locks_table,
+            expiration_secs: opts.expiration_secs,
+        }),
+    }
+}
+
+pub fn PgStorage.share(s: PgStorage) -> PgStorage {
+    PgStorage { inner: s.inner.share() }
+}
+
+pub fn PgStorage.close(move s: PgStorage) needs { std.sys.Net, std.sys.Poll } {
+    let PgStorage { inner } = move s
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        let PgStorageInner { conn, .. } = move st
+        conn.close()
+    }
+}
+
+pub fn PgStorage.release(move s: PgStorage) needs { std.sys.Net, std.sys.Poll } {
+    PgStorage.close(move s)
+}
+
+priv fn run_pg_query(
+    s: PgStorage,
+    sql: str,
+    params: [pg.Param],
+) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        try { st.conn.query(sql, params, 0u64, .None)? } catch {
+            e => fail pg_err(e)
+        }
+    }
+}
+
+priv fn pg_tables_and_exp(s: PgStorage) -> (str, str, i64) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        (st.runners_table.clone(), st.locks_table.clone(), st.expiration_secs)
+    }
+}
+
+pub fn PgStorage.register(
+    s: PgStorage,
+    runner: Runner,
+    healthy: bool,
+) -> i32 needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let (runners_table, _, _) = pg_tables_and_exp(s)
+    let addr_key = runner.address.to_key()
+    let runner_json = runner.to_json()
+    let healthy_str = if healthy { "true" } else { "false" }
+    let sql = "INSERT INTO $runners_table (address, runner, last_heartbeat, healthy) VALUES ($1, $2, NOW(), $3::boolean) ON CONFLICT (address) DO UPDATE SET runner = EXCLUDED.runner, last_heartbeat = EXCLUDED.last_heartbeat, healthy = EXCLUDED.healthy RETURNING machine_id"
+    let params = [pg.Param.text(addr_key), pg.Param.text(runner_json), pg.Param.text(healthy_str)]
+    let qr = run_pg_query(s, sql, params)?
+    if qr.rows.len() == 0u64 || qr.rows[0].len() == 0u64 {
+        fail .Decode { message: "register returned no machine_id" }
+    }
+    let mid_s = cell_to_str(qr.rows[0][0].clone())?
+    try { pg.decode_i32(mid_s)? } catch { e => fail pg_err(e) }
+}
+
+pub fn PgStorage.unregister(
+    s: PgStorage,
+    address: RunnerAddress,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let (runners_table, _, exp) = pg_tables_and_exp(s)
+    let addr_key = address.to_key()
+    let sql = "DELETE FROM $runners_table WHERE address = $1 OR last_heartbeat < NOW() - INTERVAL '$exp seconds'"
+    let params = [pg.Param.text(addr_key)]
+    let _ = run_pg_query(s, sql, params)?
+}
+
+pub fn PgStorage.get_runners(
+    s: PgStorage,
+) -> Vec<RunnerEntry> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let (runners_table, _, exp) = pg_tables_and_exp(s)
+    let sql = "SELECT runner, healthy FROM $runners_table WHERE last_heartbeat > NOW() - INTERVAL '$exp seconds'"
+    let params: [pg.Param; 0] = []
+    let qr = run_pg_query(s, sql, params)?
+    let out: Vec<RunnerEntry> = []
+    for row in qr.rows {
+        if row.len() < 2u64 {
+            continue
+        }
+        let r_text = cell_to_str(row[0].clone())?
+        let h_text = cell_to_str(row[1].clone())?
+        let healthy = try { pg.decode_bool(h_text)? } catch { _ => false }
+        let parsed: Option<Runner> = try { .Some(Runner.from_json(r_text)?) } catch { _ => .None }
+        if parsed is .Some(runner) {
+            out.push(RunnerEntry { runner, healthy })
+        }
+    }
+    out
+}
+
+pub fn PgStorage.set_runner_health(
+    s: PgStorage,
+    address: RunnerAddress,
+    healthy: bool,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let (runners_table, _, _) = pg_tables_and_exp(s)
+    let addr_key = address.to_key()
+    let healthy_str = if healthy { "true" } else { "false" }
+    let sql = "UPDATE $runners_table SET healthy = $1::boolean WHERE address = $2"
+    let params = [pg.Param.text(healthy_str), pg.Param.text(addr_key)]
+    let _ = run_pg_query(s, sql, params)?
+}
+
+/// 1-RTT batched table-lease shard acquire (`INSERT ... ORDER BY shard_id COLLATE "C" ... RETURNING shard_id`).
+pub fn PgStorage.acquire(
+    s: PgStorage,
+    address: RunnerAddress,
+    shard_ids: Vec<ShardId>,
+) -> Vec<ShardId> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    if shard_ids.len() == 0u64 {
+        return []
+    }
+    let (_, locks_table, exp) = pg_tables_and_exp(s)
+    let owner_lit = escape_sql_literal(address.to_key())?
+    let values_csv = build_shard_values_csv(owner_lit, shard_ids)?
+    let sql = "INSERT INTO $locks_table (shard_id, address, acquired_at) SELECT * FROM (VALUES $values_csv) AS requested (shard_id, address, acquired_at) ORDER BY shard_id COLLATE \"C\" ON CONFLICT (shard_id) DO UPDATE SET address = $owner_lit, acquired_at = NOW() WHERE $locks_table.address = $owner_lit OR $locks_table.acquired_at < NOW() - INTERVAL '$exp seconds' RETURNING shard_id"
+    let params: [pg.Param; 0] = []
+    let qr = run_pg_query(s, sql, params)?
+    let out: Vec<ShardId> = []
+    for row in qr.rows {
+        if row.len() > 0u64 {
+            let skey = cell_to_str(row[0].clone())?
+            let sid = try { ShardId.from_key(skey)? } catch { e => fail .Decode { message: "$e" } }
+            out.push(sid)
+        }
+    }
+    out
+}
+
+/// Updates runner heartbeat and refreshes owned shard leases in deterministic `COLLATE "C"` order.
+pub fn PgStorage.refresh(
+    s: PgStorage,
+    address: RunnerAddress,
+    shard_ids: Vec<ShardId>,
+) -> Vec<ShardId> needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let (runners_table, locks_table, _) = pg_tables_and_exp(s)
+    let addr_key = address.to_key()
+    let hb_sql = "UPDATE $runners_table SET last_heartbeat = NOW() WHERE address = $1"
+    let _ = run_pg_query(s, hb_sql, [pg.Param.text(addr_key.clone())])?
+    if shard_ids.len() == 0u64 {
+        return []
+    }
+    let in_list = build_shard_in_list(shard_ids)?
+    let sql = "WITH locked AS (SELECT shard_id FROM $locks_table WHERE address = $1 AND shard_id IN $in_list ORDER BY shard_id COLLATE \"C\" FOR UPDATE) UPDATE $locks_table SET acquired_at = NOW() WHERE address = $1 AND shard_id IN (SELECT shard_id FROM locked) RETURNING shard_id"
+    let qr = run_pg_query(s, sql, [pg.Param.text(addr_key)])?
+    let out: Vec<ShardId> = []
+    for row in qr.rows {
+        if row.len() > 0u64 {
+            let skey = cell_to_str(row[0].clone())?
+            let sid = try { ShardId.from_key(skey)? } catch { e => fail .Decode { message: "$e" } }
+            out.push(sid)
+        }
+    }
+    out
+}
+
+/// Releases one or more shard locks in canonical `COLLATE "C"` lock order (deadlock-free).
+pub fn PgStorage.release_many(
+    s: PgStorage,
+    address: RunnerAddress,
+    shard_ids: Vec<ShardId>,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    if shard_ids.len() == 0u64 {
+        return
+    }
+    let (_, locks_table, _) = pg_tables_and_exp(s)
+    let addr_key = address.to_key()
+    let in_list = build_shard_in_list(shard_ids)?
+    let sql = "WITH locked AS (SELECT shard_id FROM $locks_table WHERE address = $1 AND shard_id IN $in_list ORDER BY shard_id COLLATE \"C\" FOR UPDATE) DELETE FROM $locks_table WHERE address = $1 AND shard_id IN (SELECT shard_id FROM locked)"
+    let _ = run_pg_query(s, sql, [pg.Param.text(addr_key)])?
+}
+
+pub fn PgStorage.release_one(
+    s: PgStorage,
+    address: RunnerAddress,
+    shard_id: ShardId,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    s.release_many(address, [shard_id.clone()])?
+}
+
+pub fn PgStorage.release_all(
+    s: PgStorage,
+    address: RunnerAddress,
+) needs { std.sys.Net, std.sys.Poll } fails { StorageError } {
+    let (_, locks_table, _) = pg_tables_and_exp(s)
+    let addr_key = address.to_key()
+    let sql = "WITH locked AS (SELECT shard_id FROM $locks_table WHERE address = $1 ORDER BY shard_id COLLATE \"C\" FOR UPDATE) DELETE FROM $locks_table WHERE address = $1 AND shard_id IN (SELECT shard_id FROM locked)"
+    let _ = run_pg_query(s, sql, [pg.Param.text(addr_key)])?
+}
+
+/// Provides `RunnerStorage` backed by PostgreSQL (`cluster_runners` + `cluster_locks`).
+pub layer PgRunnerStorage(move inner: std.sync.Shared<std.sync.Mutex<PgStorageInner>>): RunnerStorage needs { std.sys.Net, std.sys.Poll } {
+    defer close_pg_inner(move inner)
+    fn register(runner: Runner, healthy: bool) -> i32 fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.register(runner, healthy)?
+    }
+    fn unregister(address: RunnerAddress) fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.unregister(address)?
+    }
+    fn get_runners() -> Vec<RunnerEntry> fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.get_runners()?
+    }
+    fn set_runner_health(address: RunnerAddress, healthy: bool) fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.set_runner_health(address, healthy)?
+    }
+    fn acquire(address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.acquire(address, shard_ids)?
+    }
+    fn refresh(address: RunnerAddress, shard_ids: Vec<ShardId>) -> Vec<ShardId> fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.refresh(address, shard_ids)?
+    }
+    fn release(address: RunnerAddress, shard_id: ShardId) fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.release_one(address, shard_id)?
+    }
+    fn release_all(address: RunnerAddress) fails { StorageError } {
+        let db = PgStorage { inner: inner.share() }
+        defer PgStorage.close(move db)
+        db.release_all(address)?
+    }
+}
+
+test "MemoryStorage enforces single-owner shard locks and clean handoff" {
+    provide { std.sys.Clock.Fixed } {
+        let mem = MemoryStorage.new(35i64)
+        defer MemoryStorage.release(move mem)
+        let a1 = RunnerAddress { host: "127.0.0.1", port: 34431i32 }
+        let a2 = RunnerAddress { host: "127.0.0.1", port: 34432i32 }
+        let m1 = mem.register(Runner { address: a1.clone(), groups: ["blood"], weight: 1.0f64 }, true)
+        let m2 = mem.register(Runner { address: a2.clone(), groups: ["blood"], weight: 1.0f64 }, true)
+        assert m1 == 1i32
+        assert m2 == 2i32
+        assert mem.get_runners().len() == 2u64
+
+        let s1 = ShardId { group: "blood", id: 1i32 }
+        let s2 = ShardId { group: "blood", id: 2i32 }
+        let taken1 = mem.acquire(a1.clone(), [s1.clone(), s2.clone()])
+        assert taken1.len() == 2u64
+
+        // Runner 2 cannot steal active locks from Runner 1.
+        let taken2 = mem.acquire(a2.clone(), [s1.clone(), s2.clone()])
+        assert taken2.len() == 0u64
+
+        // Once Runner 1 releases s1, Runner 2 immediately acquires s1.
+        mem.release_shard(a1.clone(), s1.clone())
+        let taken2_after = mem.acquire(a2.clone(), [s1.clone(), s2.clone()])
+        assert taken2_after.len() == 1u64
+        assert taken2_after[0] == s1
+    }
+}

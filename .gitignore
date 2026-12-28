@@ -1,0 +1,9 @@
+# Blood compiler store & native build outputs
+.blood/
+target/
+
+# Interop test & benchmark artifacts
+interop/node_modules/
+interop/bench-results.json
+*.log
+.DS_Store

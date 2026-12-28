@@ -1,0 +1,14 @@
+{
+  "name": "blood-cluster-interop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "interop": "bun run run-interop.ts",
+    "bench": "bun run run-bench.ts"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.2.1",
+    "@effect/sql-pg": "4.2.1",
+    "effect": "4.2.1"
+  }
+}
