@@ -2,6 +2,9 @@
 
 [![CI (Linux)](https://github.com/vitalizecare/blood-clusters/actions/workflows/ci.yml/badge.svg)](https://github.com/vitalizecare/blood-clusters/actions/workflows/ci.yml)
 
+https://github.com/user-attachments/assets/1d1ab4d9-20b8-458f-873d-c8d556ffb5a2
+
+
 > [!CAUTION]
 > **Not ready for production use.**
 > [Blood](https://github.com/anomalyco/blood) (`0.0.24`) is early pre-alpha and its cryptography and TLS stack (`std.crypto`, `pkg/tls`) are **unaudited and uncertified**. Do not deploy `blood-clusters` in production until Blood's cryptography is formally audited/certified (or terminate all external TLS outside Blood in a vetted proxy/sidecar).
